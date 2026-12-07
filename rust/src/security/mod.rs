@@ -343,6 +343,9 @@ impl SecurityManager {
                 self.check_file_access(&str_arg("path"), PathOperation::Write, cwd)
             }
             "run_bash" => self.check_command(&str_arg("command"), cwd),
+            "delegate_to_agent" | "orchestrate_tasks" => {
+                self.check_capability(Capability::AgentSpawn)
+            }
             name if CWD_ROOTED_TOOLS.contains(&name) => {
                 self.check_capability(Capability::FilesystemRead)
             }

@@ -13,6 +13,7 @@ mod runtime;
 mod security;
 mod session;
 mod skills;
+mod subagent;
 mod tui;
 
 use std::io::IsTerminal as _;

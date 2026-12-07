@@ -23,6 +23,13 @@ use crate::skills::SkillRegistry;
 use std::sync::Mutex;
 
 pub const MAX_TURNS: usize = 25;
+
+/// The native tools plus the agent tools; children get a filtered view.
+fn parent_registry() -> ToolRegistry {
+    let mut registry = default_registry();
+    crate::subagent::register(&mut registry);
+    registry
+}
 const MAX_TOOL_RESULT_CHARS: usize = 8_000;
 /// How many memories a single run may bring into context.
 const MEMORY_TOP_K: usize = 8;
@@ -97,6 +104,8 @@ pub struct Runtime {
     pub cwd: PathBuf,
     pub max_turns: usize,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// False for sub-agents: they write neither the session nor memory.
+    pub persist: bool,
 }
 
 impl Runtime {
@@ -113,7 +122,7 @@ impl Runtime {
         context.restore(summary);
         Self {
             provider: Arc::from(create_provider(cfg)),
-            registry: Arc::new(default_registry()),
+            registry: Arc::new(parent_registry()),
             gate,
             security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
                 &cwd,
@@ -126,6 +135,7 @@ impl Runtime {
             cwd,
             max_turns: MAX_TURNS,
             reasoning_effort: None,
+            persist: true,
         }
     }
 
@@ -139,7 +149,7 @@ impl Runtime {
         if tools.is_empty() {
             return lines;
         }
-        let mut registry = default_registry();
+        let mut registry = parent_registry();
         let mut policy = SecurityPolicy::default_for(&self.cwd, self.security.mode());
         for tool in tools {
             let name = tool.name();
@@ -254,17 +264,21 @@ impl Runtime {
 
     /// The request is the active task; relevant memories ride along with it.
     fn prepare_context(&self, task: &str, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
-        let recalled: Vec<MemoryContext> = self
-            .memory
-            .lock()
-            .unwrap()
-            .retrieve(task, MEMORY_TOP_K)
-            .into_iter()
-            .map(|m| MemoryContext {
-                content: m.content.clone(),
-                category: m.category.as_str(),
-            })
-            .collect();
+        // Sub-agents see only what their parent handed over.
+        let recalled: Vec<MemoryContext> = if self.persist {
+            self.memory
+                .lock()
+                .unwrap()
+                .retrieve(task, MEMORY_TOP_K)
+                .into_iter()
+                .map(|m| MemoryContext {
+                    content: m.content.clone(),
+                    category: m.category.as_str(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let count = recalled.len();
         self.context.lock().unwrap().set_run_context(task, recalled);
         if count > 0 {
@@ -298,6 +312,9 @@ impl Runtime {
             )));
         }
 
+        if !self.persist {
+            return;
+        }
         let start = start.min(history.len());
         let summary = compacted.and_then(|_| self.context.lock().unwrap().summary().cloned());
         let recorded = self.session.lock().unwrap().record(
@@ -367,6 +384,18 @@ impl Runtime {
                     reason,
                 });
                 output
+            }
+            Ok(())
+                if matches!(
+                    call.name.as_str(),
+                    crate::subagent::DELEGATE | crate::subagent::ORCHESTRATE
+                ) =>
+            {
+                let args = self
+                    .registry
+                    .parse(&call.name, &call.arguments)
+                    .unwrap_or_default();
+                self.run_agent_tool(&call.name, args, on_event).await
             }
             Ok(()) => {
                 let ctx = ToolContext {
@@ -479,8 +508,9 @@ mod tests {
     }
 
     impl Provider for Scripted {
+        /// A real provider id, so sub-agents inherit this provider.
         fn name(&self) -> &str {
-            "scripted"
+            "openai"
         }
         fn model(&self) -> &str {
             "m"
@@ -542,7 +572,7 @@ mod tests {
     ) -> (RunOutcome, Vec<ChatMessage>, Vec<String>) {
         let runtime = Runtime {
             provider,
-            registry: Arc::new(default_registry()),
+            registry: Arc::new(parent_registry()),
             gate,
             security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
                 Path::new(cwd),
@@ -557,6 +587,7 @@ mod tests {
             cwd: cwd.into(),
             max_turns,
             reasoning_effort: None,
+            persist: true,
         };
         let mut history = vec![ChatMessage::user(prompt)];
         let mut events = Vec::new();
@@ -597,6 +628,149 @@ mod tests {
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[1].len(), 4);
         assert_eq!(seen[1][0].content(), "## Active task\ngo");
+    }
+
+    #[tokio::test]
+    async fn delegation_runs_a_child_and_returns_only_its_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let provider = Scripted::new(vec![
+            tool_call(
+                "p1",
+                "delegate_to_agent",
+                json!({"task": "what is in a.txt", "role": "researcher", "constraints": ["be brief"]}),
+            ),
+            tool_call("c1", "read_file", json!({"path": "a.txt"})),
+            text("Remember that a.txt says hello"),
+            text("done"),
+        ]);
+        let (outcome, history, events) = run(
+            provider.clone(),
+            Arc::new(DenyAllGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(history.len(), 4, "the child's transcript stays out");
+        let result = history[2].content();
+        assert!(
+            result
+                .starts_with("sub-agent completed\nrole: researcher\nmodel: openai / m\nturns: 2"),
+            "{result}"
+        );
+        assert!(
+            result.contains("Remember that a.txt says hello")
+                && result.contains("tools used: read_file")
+        );
+
+        let seen = provider.seen.lock().unwrap();
+        let child_first = &seen[1];
+        assert!(
+            child_first[0]
+                .content()
+                .starts_with("You are a research sub-agent")
+        );
+        assert!(child_first.iter().any(|m| {
+            m.content()
+                .ends_with("what is in a.txt\n\nConstraints:\n- be brief")
+        }));
+        assert!(
+            child_first.iter().all(|m| m.content() != "go"),
+            "no parent conversation"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("agent · researcher → read_file")),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e.contains("memory · saved")),
+            "children never write memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestration_hands_results_to_dependents_and_skips_broken_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = json!({"maxConcurrency": 1, "tasks": [
+            {"id": "a", "task": "find it", "role": "researcher"},
+            {"id": "b", "task": "use it", "dependencies": ["a"], "role": "planner"},
+            {"id": "x", "task": "bad", "role": "nope"},
+            {"id": "y", "task": "after bad", "dependencies": ["x"]},
+        ]});
+        let provider = Scripted::new(vec![
+            tool_call("p1", "orchestrate_tasks", plan),
+            text("A found"),
+            text("B planned"),
+            text("done"),
+        ]);
+        let (_, history, _) = run(
+            provider.clone(),
+            Arc::new(DenyAllGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
+        let digest = history[2].content();
+        assert!(
+            digest.starts_with(
+                "orchestration partial — 2 completed, 1 failed, 1 skipped, 0 cancelled (of 4)"
+            ),
+            "{digest}"
+        );
+        assert!(
+            digest.contains("a: completed\n  A found")
+                && digest.contains("x: failed\n  unknown role \"nope\"")
+        );
+        assert!(digest.contains("y: skipped"));
+        {
+            let seen = provider.seen.lock().unwrap();
+            assert!(
+                seen[2]
+                    .iter()
+                    .any(|m| m.content().contains("Context:\n## a (completed)\nA found")),
+                "b sees a's result"
+            );
+        }
+
+        let rejected = Scripted::new(vec![
+            tool_call(
+                "p1",
+                "orchestrate_tasks",
+                json!({"tasks": [{"id": "a", "task": "t", "dependencies": ["a"]}]}),
+            ),
+            text("ok"),
+        ]);
+        let (_, history, _) = run(rejected, Arc::new(DenyAllGate), dir.path(), MAX_TURNS).await;
+        assert!(
+            history[2]
+                .content()
+                .starts_with("plan rejected: task \"a\" depends on itself"),
+            "{}",
+            history[2].content()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_never_gets_the_agent_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call(
+                "p1",
+                "delegate_to_agent",
+                json!({"task": "t", "tools": ["delegate_to_agent"]}),
+            ),
+            text("ok"),
+        ]);
+        let (_, history, _) = run(provider, Arc::new(DenyAllGate), dir.path(), MAX_TURNS).await;
+        assert!(
+            history[2].content().contains("- no usable tools for role \"general\" — delegate_to_agent is not available to sub-agents"),
+            "{}",
+            history[2].content()
+        );
     }
 
     #[tokio::test]
@@ -651,6 +825,7 @@ mod tests {
             cwd: dir.path().into(),
             max_turns: MAX_TURNS,
             reasoning_effort: None,
+            persist: true,
         };
         let mut history = vec![ChatMessage::user("Remember that deploys happen on Fridays")];
         let mut events = Vec::new();

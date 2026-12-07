@@ -10,8 +10,8 @@ use crate::agent::registry::ToolSpec;
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest};
 
 const MAX_TOKENS: u32 = 8192;
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const API_VERSION: &str = "2023-06-01";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const API_VERSION: &str = "2023-06-01";
 
 pub struct AnthropicProvider {
     client: reqwest::Client,

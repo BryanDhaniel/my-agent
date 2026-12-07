@@ -16,7 +16,7 @@ use super::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage, c
 use crate::agent::registry::ToolSpec;
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest};
 
-const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 pub struct GeminiProvider {
     client: reqwest::Client,

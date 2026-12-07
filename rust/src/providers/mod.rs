@@ -2,6 +2,7 @@
 //! Each speaks its vendor's HTTP API directly (there are no official Rust SDKs).
 
 pub mod anthropic;
+pub mod catalog;
 pub mod gemini;
 pub mod openai;
 pub mod registry;

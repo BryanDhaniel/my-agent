@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::ProviderName;
-use crate::providers::registry::find_model;
 
 /// Where a resolved key came from, so the UI can say so without printing it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,16 +156,16 @@ impl SelectionStore {
         Self { file }
     }
 
-    /// Missing, corrupt, or naming an unknown provider: `None`. A model the
-    /// registry does not list falls back to the provider's default.
+    /// Missing, corrupt, or naming an unknown provider: `None`. Any model id
+    /// is kept (the provider's live list goes beyond the registry); an empty
+    /// one falls back to the provider's default.
     pub fn load(&self) -> Option<(ProviderName, String)> {
         let raw = std::fs::read_to_string(&self.file).ok()?;
         let saved: Selection = serde_json::from_str(&raw).ok()?;
         let provider = ProviderName::parse(&saved.provider)?;
-        let model = match find_model(provider.as_str(), &saved.model) {
-            Some(model) => model.id,
-            None => provider.default_model(),
-        };
+        let model = Some(saved.model.trim())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(provider.default_model());
         Some((provider, model.to_string()))
     }
 
@@ -255,7 +254,17 @@ mod tests {
         );
         std::fs::write(
             dir.path().join("x/config.json"),
-            r#"{"provider":"openai","model":"nope"}"#,
+            r#"{"provider":"openai","model":"gpt-5-unlisted"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.load(),
+            Some((ProviderName::OpenAI, "gpt-5-unlisted".into())),
+            "models from the live list survive a restart"
+        );
+        std::fs::write(
+            dir.path().join("x/config.json"),
+            r#"{"provider":"openai","model":" "}"#,
         )
         .unwrap();
         assert_eq!(

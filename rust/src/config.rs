@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::providers::registry::{PROVIDERS, ProviderDefinition};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderName {
     OpenAI,
     Anthropic,

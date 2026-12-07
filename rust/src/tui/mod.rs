@@ -24,7 +24,8 @@ use tokio::task::JoinHandle;
 use crate::agent::ChatMessage;
 use crate::config::{AgentConfig, CliFlags, ProviderName};
 use crate::permissions::{Asker, ModeGate, PermissionMode, PermissionRequest, PermissionResponse};
-use crate::providers::create_provider;
+use crate::providers::catalog::RemoteModel;
+use crate::providers::{catalog, create_provider};
 use crate::runtime::{AgentEvent, RunOutcome, RunStatus, Runtime};
 use app::{Action, App, PendingPermission, PickItem};
 
@@ -32,6 +33,7 @@ enum UiMsg {
     Agent(AgentEvent),
     Permission(PermissionRequest, oneshot::Sender<PermissionResponse>),
     Finished(Vec<ChatMessage>, RunOutcome),
+    Models(ProviderName, Result<Vec<RemoteModel>, String>),
 }
 
 /// Hands permission requests to the UI loop and waits for the answer.
@@ -136,7 +138,11 @@ impl Controller {
                 ));
             }
             Action::SaveKey(provider, key) => match Credentials::default().set(provider, &key) {
-                Ok(()) => self.app.open_setup_models(provider),
+                Ok(()) => {
+                    // A new key may see different models than a cached list.
+                    self.app.models.remove(&provider);
+                    self.app.open_setup_models(provider);
+                }
                 Err(e) => self.app.view.notice(format!("✗ {e}")),
             },
             Action::RemoveCredential(provider) => self.remove_credential(provider),
@@ -296,7 +302,25 @@ impl Controller {
                 self.app.busy_since = None;
                 self.app.view.live_text.clear();
             }
+            UiMsg::Models(provider, result) => self.app.models_fetched(provider, result),
         }
+    }
+
+    /// Fetch a live model list the app asked for, off the UI loop.
+    fn fetch_models(&mut self) {
+        let Some(provider) = self.app.fetch_models.take() else {
+            return;
+        };
+        let Some((key, _)) = Credentials::default().resolve(provider) else {
+            return; // not configured: the built-in list is all there is
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = catalog::list_models(provider, &key)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiMsg::Models(provider, result));
+        });
     }
 }
 
@@ -376,6 +400,7 @@ async fn event_loop(
                     if let Some(action) = ctl.app.on_key(key) {
                         ctl.perform(action);
                     }
+                    ctl.fetch_models();
                     ctl.gate.set_mode(ctl.app.mode);
                 }
                 Some(Ok(Event::Paste(text))) => ctl.app.on_paste(&text),

@@ -10,7 +10,7 @@ use super::registry::model_supports_reasoning;
 use super::{Provider, StreamEvent, StreamOptions, TokenUsage, check_status, sse};
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest};
 
-const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub(crate) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const GLM_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
 
 pub struct OpenAiProvider {

@@ -7,11 +7,14 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::oneshot;
 
+use std::collections::HashMap;
+
 use super::commands::{SLASH_COMMANDS, SlashCommand, is_command_token, suggest};
 use super::view::{ChatViewState, PanelRow};
 use crate::config::ProviderName;
 use crate::permissions::{PermissionMode, PermissionRequest, PermissionResponse};
 use crate::providers::ReasoningEffort;
+use crate::providers::catalog::RemoteModel;
 
 /// Side effects the controller must perform.
 #[derive(Debug, PartialEq)]
@@ -119,6 +122,11 @@ pub struct App {
     pub suggestion: usize,
     pub picker: Option<Picker>,
     pub key_entry: Option<KeyEntry>,
+    /// Live model lists fetched this session, by provider.
+    pub models: HashMap<ProviderName, Vec<RemoteModel>>,
+    /// A model list the controller should fetch (set when a picker opens
+    /// without one).
+    pub fetch_models: Option<ProviderName>,
     /// The project's skills, offered after the built-in commands.
     pub skills: Vec<SlashCommand>,
     pub pending: VecDeque<PendingPermission>,
@@ -143,6 +151,8 @@ impl App {
             suggestion: 0,
             picker: None,
             key_entry: None,
+            models: HashMap::new(),
+            fetch_models: None,
             skills: Vec::new(),
             pending: VecDeque::new(),
             mode,
@@ -457,26 +467,12 @@ impl App {
     pub fn open_setup_models(&mut self, provider: ProviderName) {
         let def = provider.definition();
         let current = if provider == self.provider {
-            self.model.as_str()
+            self.model.clone()
         } else {
-            def.default_model
+            def.default_model.to_string()
         };
-        let items: Vec<PickItem> = def
-            .models
-            .iter()
-            .map(|m| PickItem {
-                id: m.id.into(),
-                label: m.name.into(),
-                detail: m.id.into(),
-            })
-            .collect();
-        let selected = def.models.iter().position(|m| m.id == current).unwrap_or(0);
-        self.picker = Some(Picker {
-            kind: PickerKind::SetupModel(provider),
-            title: format!("Select model — {}", def.name),
-            items,
-            selected,
-        });
+        let title = format!("Select model — {}", def.name);
+        self.open_model_picker(PickerKind::SetupModel(provider), provider, &current, title);
     }
 
     fn open_provider_menu(&mut self, provider: ProviderName) {
@@ -597,38 +593,127 @@ impl App {
     }
 
     fn open_models(&mut self) {
-        let def = self.provider.definition();
-        let mut items: Vec<PickItem> = def
-            .models
-            .iter()
-            .map(|m| PickItem {
-                id: m.id.into(),
-                label: m.name.into(),
-                detail: if m.id == self.model {
-                    "active".into()
-                } else {
-                    m.id.into()
-                },
-            })
-            .collect();
-        // A model set by flag or env may not be in the registry; keep it pickable.
-        if !items.iter().any(|i| i.id == self.model) {
-            items.insert(
-                0,
-                PickItem {
-                    id: self.model.clone(),
-                    label: self.model.clone(),
-                    detail: "active".into(),
-                },
-            );
+        let provider = self.provider;
+        let title = format!("Select model — {}", provider.definition().name);
+        self.open_model_picker(PickerKind::Model, provider, &self.model.clone(), title);
+    }
+
+    /// Models for `provider`: the live list once fetched, else the built-in
+    /// registry (and a fetch is requested). The active model always appears.
+    fn model_items(&mut self, provider: ProviderName) -> Vec<PickItem> {
+        let mut items: Vec<PickItem> = match self.models.get(&provider) {
+            Some(models) => models
+                .iter()
+                .map(|m| PickItem {
+                    id: m.id.clone(),
+                    label: m.name.clone(),
+                    detail: m.id.clone(),
+                })
+                .collect(),
+            None => {
+                self.fetch_models = Some(provider);
+                provider
+                    .definition()
+                    .models
+                    .iter()
+                    .map(|m| PickItem {
+                        id: m.id.into(),
+                        label: m.name.into(),
+                        detail: m.id.into(),
+                    })
+                    .collect()
+            }
+        };
+        if provider == self.provider {
+            // A model set by flag, env or /model <id> may not be listed.
+            if !items.iter().any(|i| i.id == self.model) {
+                items.insert(
+                    0,
+                    PickItem {
+                        id: self.model.clone(),
+                        label: self.model.clone(),
+                        detail: String::new(),
+                    },
+                );
+            }
+            for item in items.iter_mut().filter(|i| i.id == self.model) {
+                item.detail = "active".into();
+            }
         }
-        let selected = items.iter().position(|i| i.id == self.model).unwrap_or(0);
+        items
+    }
+
+    fn open_model_picker(
+        &mut self,
+        kind: PickerKind,
+        provider: ProviderName,
+        current: &str,
+        title: String,
+    ) {
+        let items = self.model_items(provider);
+        let selected = items.iter().position(|i| i.id == current).unwrap_or(0);
+        let title = if self.models.contains_key(&provider) {
+            title
+        } else {
+            format!("{title} (loading…)")
+        };
         self.picker = Some(Picker {
-            kind: PickerKind::Model,
-            title: format!("Select model — {}", def.name),
+            kind,
+            title,
             items,
             selected,
         });
+    }
+
+    /// The provider's live model list arrived (or failed). An open picker for
+    /// that provider is refreshed in place, keeping the highlighted model.
+    pub fn models_fetched(
+        &mut self,
+        provider: ProviderName,
+        result: Result<Vec<RemoteModel>, String>,
+    ) {
+        let name = provider.definition().name;
+        match result {
+            Ok(models) if !models.is_empty() => {
+                self.models.insert(provider, models);
+            }
+            Ok(_) => self.view.notice(format!(
+                "{name} returned no models — showing the built-in list"
+            )),
+            Err(e) => self.view.notice(format!(
+                "✗ could not list {name} models: {e} — showing the built-in list"
+            )),
+        }
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let highlighted = picker
+            .items
+            .get(picker.selected)
+            .map(|i| i.id.clone())
+            .unwrap_or_default();
+        match picker.kind {
+            PickerKind::Model if provider == self.provider => {
+                if self.models.contains_key(&provider) {
+                    self.open_models();
+                } else {
+                    picker.title = picker.title.trim_end_matches(" (loading…)").to_string();
+                }
+            }
+            PickerKind::SetupModel(p) if p == provider => {
+                if self.models.contains_key(&provider) {
+                    self.open_setup_models(provider);
+                } else {
+                    picker.title = picker.title.trim_end_matches(" (loading…)").to_string();
+                }
+            }
+            _ => return,
+        }
+        if let Some(picker) = &mut self.picker
+            && let Some(i) = picker.items.iter().position(|i| i.id == highlighted)
+        {
+            picker.selected = i;
+        }
     }
 
     /// Saved sessions, newest first; no list to show means a notice instead.
@@ -853,6 +938,61 @@ mod tests {
             a.on_key(key(KeyCode::Enter)),
             Some(Action::Submit("/grill-me my plan".into()))
         );
+    }
+
+    #[test]
+    fn model_picker_swaps_in_the_live_list_and_caches_it() {
+        let mut a = app();
+        a.execute_command("/model");
+        assert_eq!(
+            a.fetch_models,
+            Some(ProviderName::OpenAI),
+            "asks for the live list"
+        );
+        assert!(a.picker.as_ref().unwrap().title.ends_with("(loading…)"));
+        a.picker.as_mut().unwrap().selected = 1;
+        let highlighted = a.picker.as_ref().unwrap().items[1].id.clone();
+
+        let live = |id: &str| RemoteModel {
+            id: id.into(),
+            name: id.into(),
+        };
+        a.models_fetched(
+            ProviderName::OpenAI,
+            Ok(vec![live("gpt-4o-mini"), live(&highlighted), live("o3")]),
+        );
+        let picker = a.picker.as_ref().unwrap();
+        assert_eq!(picker.title, "Select model — OpenAI");
+        let ids: Vec<&str> = picker.items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"o3"), "{ids:?}");
+        assert_eq!(
+            picker.items[picker.selected].id, highlighted,
+            "keeps the highlight"
+        );
+        assert_eq!(
+            picker
+                .items
+                .iter()
+                .find(|i| i.id == "gpt-4o-mini")
+                .unwrap()
+                .detail,
+            "active"
+        );
+
+        a.picker = None;
+        a.fetch_models = None;
+        a.execute_command("/model");
+        assert_eq!(a.fetch_models, None, "cached for the session");
+        assert!(!a.picker.as_ref().unwrap().title.contains("loading"));
+
+        a.open_setup_models(ProviderName::Glm);
+        a.models_fetched(ProviderName::Glm, Err("HTTP 401: bad key".into()));
+        assert_eq!(
+            a.picker.as_ref().unwrap().title,
+            "Select model — GLM",
+            "falls back to the built-in list"
+        );
+        assert!(last_notice(&a).starts_with("✗ could not list GLM models: HTTP 401: bad key"));
     }
 
     #[test]

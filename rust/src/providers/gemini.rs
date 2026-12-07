@@ -23,7 +23,6 @@ pub struct GeminiProvider {
     api_key: String,
     model: String,
     base_url: String,
-    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl GeminiProvider {
@@ -34,7 +33,6 @@ impl GeminiProvider {
             api_key,
             model,
             base_url,
-            reasoning_effort: None,
         }
     }
 }
@@ -55,9 +53,6 @@ impl Provider for GeminiProvider {
     fn model(&self) -> &str {
         &self.model
     }
-    fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
-        self.reasoning_effort = Some(effort);
-    }
 
     fn stream(
         &self,
@@ -73,7 +68,7 @@ impl Provider for GeminiProvider {
             body["tools"] = json!([{"functionDeclarations": to_gemini_tools(&options.tools)}]);
         }
         // An unsupported thinkingConfig is rejected by the API.
-        if let Some(effort) = options.reasoning_effort.or(self.reasoning_effort)
+        if let Some(effort) = options.reasoning_effort
             && model_supports_reasoning("gemini", &self.model)
         {
             body["generationConfig"] =

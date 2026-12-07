@@ -7,7 +7,7 @@ use futures::stream::{BoxStream, StreamExt};
 use serde_json::{Value, json};
 
 use super::registry::model_supports_reasoning;
-use super::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage, check_status, sse};
+use super::{Provider, StreamEvent, StreamOptions, TokenUsage, check_status, sse};
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest};
 
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -19,7 +19,6 @@ pub struct OpenAiProvider {
     api_key: String,
     model: String,
     base_url: String,
-    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl OpenAiProvider {
@@ -30,7 +29,6 @@ impl OpenAiProvider {
             api_key,
             model,
             base_url,
-            reasoning_effort: None,
         }
     }
 
@@ -122,9 +120,6 @@ impl Provider for OpenAiProvider {
     fn model(&self) -> &str {
         &self.model
     }
-    fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
-        self.reasoning_effort = Some(effort);
-    }
 
     fn stream(
         &self,
@@ -147,7 +142,7 @@ impl Provider for OpenAiProvider {
         }
         // reasoning_effort is a 400 on a plain chat model, so only reasoning
         // models in the registry get it.
-        if let Some(effort) = options.reasoning_effort.or(self.reasoning_effort)
+        if let Some(effort) = options.reasoning_effort
             && model_supports_reasoning(self.name, &self.model)
         {
             body["reasoning_effort"] = json!(effort.as_str());

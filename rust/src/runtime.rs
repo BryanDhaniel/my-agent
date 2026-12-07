@@ -2,6 +2,7 @@
 //! results back, until it answers without calling a tool.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use serde_json::Value;
@@ -9,7 +10,7 @@ use serde_json::Value;
 use crate::agent::registry::{ToolContext, ToolRegistry};
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest, truncate_chars};
 use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
-use crate::providers::{Provider, StreamEvent, StreamOptions, TokenUsage};
+use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
 
 pub const MAX_TURNS: usize = 25;
 const MAX_TOOL_RESULT_CHARS: usize = 8_000;
@@ -63,15 +64,18 @@ pub struct RunOutcome {
     pub error: Option<String>,
 }
 
-pub struct Runtime<'a> {
-    pub provider: &'a dyn Provider,
-    pub registry: &'a ToolRegistry,
-    pub gate: &'a dyn PermissionGate,
+/// Everything one run needs. Cheap to clone, so a run can move onto its own task.
+#[derive(Clone)]
+pub struct Runtime {
+    pub provider: Arc<dyn Provider>,
+    pub registry: Arc<ToolRegistry>,
+    pub gate: Arc<dyn PermissionGate>,
     pub cwd: PathBuf,
     pub max_turns: usize,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-impl Runtime<'_> {
+impl Runtime {
     /// Run until the model stops calling tools. Messages it produces are
     /// appended to `history` as they happen. Cancel by dropping the future;
     /// the caller then owns restoring `history` to a consistent state.
@@ -90,7 +94,7 @@ impl Runtime<'_> {
             on_event(AgentEvent::LlmRequested { turn });
             let options = StreamOptions {
                 tools: self.registry.specs(),
-                reasoning_effort: None,
+                reasoning_effort: self.reasoning_effort,
             };
             let mut stream = self.provider.stream(history.clone(), options);
 
@@ -261,12 +265,12 @@ mod tests {
     }
 
     impl Scripted {
-        fn new(mut replies: Vec<AssistantMessage>) -> Self {
+        fn new(mut replies: Vec<AssistantMessage>) -> Arc<Self> {
             replies.reverse();
-            Self {
+            Arc::new(Self {
                 replies: Mutex::new(replies),
                 seen: Mutex::new(Vec::new()),
-            }
+            })
         }
     }
 
@@ -317,18 +321,18 @@ mod tests {
     }
 
     async fn run(
-        provider: &Scripted,
-        gate: &dyn PermissionGate,
+        provider: Arc<Scripted>,
+        gate: Arc<dyn PermissionGate>,
         cwd: &std::path::Path,
         max_turns: usize,
     ) -> (RunOutcome, Vec<ChatMessage>, Vec<String>) {
-        let registry = default_registry();
         let runtime = Runtime {
             provider,
-            registry: &registry,
+            registry: Arc::new(default_registry()),
             gate,
             cwd: cwd.into(),
             max_turns,
+            reasoning_effort: None,
         };
         let mut history = vec![ChatMessage::user("go")];
         let mut events = Vec::new();
@@ -347,7 +351,13 @@ mod tests {
             text("done"),
         ]);
 
-        let (outcome, history, _) = run(&provider, &DenyAllGate, dir.path(), MAX_TURNS).await;
+        let (outcome, history, _) = run(
+            provider.clone(),
+            Arc::new(DenyAllGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
 
         assert_eq!(outcome.status, RunStatus::Completed);
         assert_eq!(outcome.turns, 2);
@@ -371,7 +381,13 @@ mod tests {
             text("ok"),
         ]);
 
-        let (outcome, history, events) = run(&provider, &DenyAllGate, dir.path(), MAX_TURNS).await;
+        let (outcome, history, events) = run(
+            provider.clone(),
+            Arc::new(DenyAllGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
 
         assert_eq!(outcome.status, RunStatus::Completed);
         assert!(!dir.path().join("x.txt").exists());
@@ -392,7 +408,13 @@ mod tests {
             tool_call("c1", "write_file", json!({"path": "x.txt", "content": "x"})),
             text("ok"),
         ]);
-        let (outcome, _, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        let (outcome, _, _) = run(
+            provider.clone(),
+            Arc::new(AutoApproveGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
         assert_eq!(outcome.status, RunStatus::Completed);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("x.txt")).unwrap(),
@@ -408,7 +430,13 @@ mod tests {
             tool_call("c2", "read_file", json!({})),
             text("ok"),
         ]);
-        let (outcome, history, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        let (outcome, history, _) = run(
+            provider.clone(),
+            Arc::new(AutoApproveGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
         assert_eq!(outcome.status, RunStatus::Completed);
         let results: Vec<_> = history
             .iter()
@@ -432,7 +460,7 @@ mod tests {
             tool_call("c1", "glob", json!({"pattern": "*"})),
             tool_call("c2", "glob", json!({"pattern": "*"})),
         ]);
-        let (outcome, _, _) = run(&provider, &AutoApproveGate, dir.path(), 2).await;
+        let (outcome, _, _) = run(provider.clone(), Arc::new(AutoApproveGate), dir.path(), 2).await;
         assert_eq!(outcome.status, RunStatus::Failed);
         assert_eq!(
             outcome.error.as_deref(),
@@ -444,7 +472,13 @@ mod tests {
     async fn provider_errors_fail_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Scripted::new(vec![]);
-        let (outcome, history, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        let (outcome, history, _) = run(
+            provider.clone(),
+            Arc::new(AutoApproveGate),
+            dir.path(),
+            MAX_TURNS,
+        )
+        .await;
         assert_eq!(outcome.status, RunStatus::Failed);
         assert_eq!(outcome.error.as_deref(), Some("no more replies"));
         assert_eq!(history.len(), 1);

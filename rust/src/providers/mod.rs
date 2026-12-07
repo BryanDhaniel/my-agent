@@ -72,7 +72,8 @@ pub struct TokenUsage {
 pub struct StreamOptions {
     /// Tools the model may call; empty means none.
     pub tools: Vec<ToolSpec>,
-    /// Overrides the provider's own effort setting for this call.
+    /// Requested effort. Providers send it only when the model supports
+    /// reasoning controls (anything else would be a 400).
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -91,9 +92,6 @@ pub enum StreamEvent {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
-    /// Set the effort for later streams. Providers whose model does not
-    /// support it ignore it, and never send the parameter (it would be a 400).
-    fn set_reasoning_effort(&mut self, _effort: ReasoningEffort) {}
     /// Dropping the returned stream cancels the request.
     fn stream(
         &self,

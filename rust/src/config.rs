@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::providers::registry::PROVIDERS;
+use crate::providers::registry::{PROVIDERS, ProviderDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderName {
@@ -38,12 +38,21 @@ impl ProviderName {
         }
     }
 
-    pub fn default_model(self) -> &'static str {
+    /// This provider's registry entry (display name, models, default).
+    pub fn definition(self) -> &'static ProviderDefinition {
         PROVIDERS
             .iter()
             .find(|p| p.id == self)
             .expect("every provider has a registry entry")
-            .default_model
+    }
+
+    pub fn default_model(self) -> &'static str {
+        self.definition().default_model
+    }
+
+    /// True when the provider's API key is set (environment or .env files).
+    pub fn configured(self) -> bool {
+        env_non_empty(self.api_key_env()).is_some()
     }
 }
 

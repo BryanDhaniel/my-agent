@@ -1,0 +1,756 @@
+//! TUI state and keyboard handling. Pure: keys in, state changes and
+//! `Action`s out. The controller in `mod.rs` performs the actions.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tokio::sync::oneshot;
+
+use super::commands::{SLASH_COMMANDS, is_command_token, suggest};
+use super::view::{ChatViewState, PanelRow};
+use crate::config::ProviderName;
+use crate::permissions::{PermissionMode, PermissionRequest, PermissionResponse};
+use crate::providers::ReasoningEffort;
+
+/// Side effects the controller must perform.
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Submit(String),
+    Cancel,
+    Quit,
+    UseProvider(ProviderName),
+    UseModel(String),
+    NewConversation,
+}
+
+pub struct PendingPermission {
+    pub request: PermissionRequest,
+    /// Highlighted option in the prompt.
+    pub selected: usize,
+    pub reply: Option<oneshot::Sender<PermissionResponse>>,
+}
+
+impl PendingPermission {
+    /// `[Yes, (Yes + always)?, No]`; the middle option needs a rule key.
+    pub fn options(&self) -> &'static [&'static str] {
+        if self.request.rule_key.is_some() {
+            &[
+                "Yes",
+                "Yes, and don't ask again this session",
+                "No, and tell the agent what to do",
+            ]
+        } else {
+            &["Yes", "No, and tell the agent what to do"]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PickerKind {
+    Provider,
+    Model,
+    Effort,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickItem {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picker {
+    pub kind: PickerKind,
+    pub title: String,
+    pub items: Vec<PickItem>,
+    pub selected: usize,
+}
+
+pub fn effort_description(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "fastest · minimal thinking",
+        ReasoningEffort::Medium => "balanced",
+        ReasoningEffort::High => "more thinking",
+        ReasoningEffort::Xhigh => "heavy reasoning",
+        ReasoningEffort::Max => "maximum reasoning",
+    }
+}
+
+pub fn effort_glyph(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "○",
+        ReasoningEffort::Medium => "◐",
+        ReasoningEffort::High => "●",
+        ReasoningEffort::Xhigh => "◉",
+        ReasoningEffort::Max => "◈",
+    }
+}
+
+pub struct App {
+    pub view: ChatViewState,
+    pub input: String,
+    /// Cursor position in chars.
+    pub cursor: usize,
+    pub suggestion: usize,
+    pub picker: Option<Picker>,
+    pub pending: VecDeque<PendingPermission>,
+    pub mode: PermissionMode,
+    pub effort: ReasoningEffort,
+    pub verbose: bool,
+    /// Transcript lines scrolled up from the bottom; 0 follows new output.
+    pub scroll: usize,
+    pub busy_since: Option<Instant>,
+    pub provider: ProviderName,
+    pub model: String,
+    pub cwd: String,
+    pub allowed_rules: Vec<String>,
+}
+
+impl App {
+    pub fn new(provider: ProviderName, model: String, cwd: String, mode: PermissionMode) -> Self {
+        Self {
+            view: ChatViewState::default(),
+            input: String::new(),
+            cursor: 0,
+            suggestion: 0,
+            picker: None,
+            pending: VecDeque::new(),
+            mode,
+            effort: ReasoningEffort::High,
+            verbose: false,
+            scroll: 0,
+            busy_since: None,
+            provider,
+            model,
+            cwd,
+            allowed_rules: Vec::new(),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy_since.is_some()
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return Some(Action::Quit),
+            // shift+tab cycles the permission mode; plain tab completes commands.
+            KeyCode::BackTab => {
+                self.mode = self.mode.next();
+                return None;
+            }
+            KeyCode::PageUp => {
+                self.scroll += 10;
+                return None;
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(10);
+                return None;
+            }
+            _ => {}
+        }
+        if self.picker.is_some() {
+            return self.picker_key(key);
+        }
+        if !self.pending.is_empty() {
+            self.permission_key(key);
+            return None;
+        }
+        if self.busy() {
+            match key.code {
+                KeyCode::Esc => return Some(Action::Cancel),
+                KeyCode::Char('v') => self.verbose = !self.verbose,
+                _ => {}
+            }
+            return None;
+        }
+
+        let suggestions = suggest(&self.input);
+        if !suggestions.is_empty() {
+            let n = suggestions.len();
+            match key.code {
+                KeyCode::Up => {
+                    self.suggestion = (self.suggestion + n - 1) % n;
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.suggestion = (self.suggestion + 1) % n;
+                    return None;
+                }
+                KeyCode::Tab => {
+                    let pick = suggestions[self.suggestion.min(n - 1)];
+                    self.set_input(format!("/{}", pick.name));
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        self.edit_key(key)
+    }
+
+    /// Bracketed paste lands in the input as-is.
+    pub fn on_paste(&mut self, text: &str) {
+        if self.picker.is_none() && self.pending.is_empty() && !self.busy() {
+            self.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+    }
+
+    fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let len = self.input.chars().count();
+        match key.code {
+            KeyCode::Enter => return self.submit(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.remove_chars(self.cursor - 1, self.cursor);
+            }
+            KeyCode::Delete if self.cursor < len => self.remove_chars(self.cursor, self.cursor + 1),
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = len,
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = len,
+            KeyCode::Char('u') if ctrl => self.remove_chars(0, self.cursor),
+            KeyCode::Char('w') if ctrl => {
+                let chars: Vec<char> = self.input.chars().collect();
+                let mut start = self.cursor;
+                while start > 0 && chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                while start > 0 && !chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                self.remove_chars(start, self.cursor);
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert(&c.to_string());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn byte_at(&self, char_index: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.input.len(), |(i, _)| i)
+    }
+
+    fn insert(&mut self, text: &str) {
+        let at = self.byte_at(self.cursor);
+        self.input.insert_str(at, text);
+        self.cursor += text.chars().count();
+        // Reset the highlight together with the edit, never in a later pass.
+        self.suggestion = 0;
+    }
+
+    fn remove_chars(&mut self, from: usize, to: usize) {
+        let (a, b) = (self.byte_at(from), self.byte_at(to));
+        self.input.replace_range(a..b, "");
+        self.cursor = from;
+        self.suggestion = 0;
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.cursor = text.chars().count();
+        self.input = text;
+        self.suggestion = 0;
+    }
+
+    fn submit(&mut self) -> Option<Action> {
+        let trimmed = self.input.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(action) = self.execute_command(&trimmed) {
+            self.set_input(String::new());
+            return action;
+        }
+        // A bare token like "/" or "/mo": Enter runs the highlighted suggestion.
+        if is_command_token(&trimmed) {
+            let suggestions = suggest(&trimmed);
+            let pick = suggestions.get(self.suggestion.min(suggestions.len().saturating_sub(1)));
+            self.set_input(String::new());
+            return match pick {
+                Some(c) => self.execute_command(&format!("/{}", c.name)).flatten(),
+                None => {
+                    self.view
+                        .notice(format!("unknown command \"{trimmed}\", try /help"));
+                    None
+                }
+            };
+        }
+        self.set_input(String::new());
+        self.view.error = None;
+        self.scroll = 0;
+        self.view.push_user(&trimmed);
+        Some(Action::Submit(trimmed))
+    }
+
+    /// `None` when `command` is not a built-in; otherwise the action it needs.
+    fn execute_command(&mut self, command: &str) -> Option<Option<Action>> {
+        let mut words = command.split_whitespace();
+        let head = words.next()?;
+        let arg = words.next();
+        let exact = arg.is_none();
+        Some(match head {
+            "/provider" => self.provider_command(arg),
+            "/model" => match arg {
+                Some(id) => Some(Action::UseModel(id.to_string())),
+                None => {
+                    self.open_models();
+                    None
+                }
+            },
+            "/effort" => {
+                match arg.map(|a| a.to_ascii_lowercase().parse::<ReasoningEffort>()) {
+                    Some(Ok(level)) => self.set_effort(level),
+                    _ => self.open_effort(),
+                }
+                None
+            }
+            "/exit" if exact => Some(Action::Quit),
+            "/help" if exact => {
+                self.show_help();
+                None
+            }
+            "/new" if exact => Some(Action::NewConversation),
+            "/verbose" if exact => {
+                self.verbose = !self.verbose;
+                self.view.notice(format!(
+                    "tool output {}",
+                    if self.verbose { "shown" } else { "hidden" }
+                ));
+                None
+            }
+            _ => return None,
+        })
+    }
+
+    fn provider_command(&mut self, arg: Option<&str>) -> Option<Action> {
+        let Some(id) = arg else {
+            self.open_providers();
+            return None;
+        };
+        match ProviderName::parse(id) {
+            None => {
+                self.view
+                    .notice(format!("unknown provider \"{id}\", try /provider"));
+                None
+            }
+            Some(p) => self.use_provider(p),
+        }
+    }
+
+    fn use_provider(&mut self, provider: ProviderName) -> Option<Action> {
+        if provider.configured() {
+            return Some(Action::UseProvider(provider));
+        }
+        // shortcut: no in-app key entry yet; keys come from the environment until the credentials phase.
+        self.view.notice(format!(
+            "✗ {} is not configured: set {} (shell or .env.local) and restart",
+            provider.definition().name,
+            provider.api_key_env()
+        ));
+        None
+    }
+
+    fn set_effort(&mut self, level: ReasoningEffort) {
+        self.effort = level;
+        self.view.notice(format!("reasoning effort: {level}"));
+    }
+
+    fn show_help(&mut self) {
+        let commands = SLASH_COMMANDS
+            .iter()
+            .map(|c| PanelRow {
+                label: format!("/{}", c.name),
+                detail: c.description.into(),
+            })
+            .collect();
+        let keys = [
+            ("y / n", "allow once / deny a tool call"),
+            ("a", "always allow that tool this session"),
+            ("shift+tab", "cycle permission mode (auto · manual · plan)"),
+            ("esc", "interrupt a running turn"),
+            ("v", "toggle full tool output during a turn"),
+            ("pgup / pgdn", "scroll the transcript"),
+            ("ctrl+c", "abort and quit"),
+        ]
+        .iter()
+        .map(|(label, detail)| PanelRow {
+            label: (*label).into(),
+            detail: (*detail).into(),
+        })
+        .collect();
+        self.view.panel("Commands", commands);
+        self.view.panel("Keys", keys);
+    }
+
+    fn open_providers(&mut self) {
+        let items: Vec<PickItem> = ProviderName::ALL
+            .iter()
+            .map(|&p| PickItem {
+                id: p.as_str().into(),
+                label: p.definition().name.into(),
+                detail: match (p.configured(), p == self.provider) {
+                    (true, true) => "configured · active".into(),
+                    (true, false) => "configured".into(),
+                    (false, _) => format!("not configured · set {}", p.api_key_env()),
+                },
+            })
+            .collect();
+        let selected = ProviderName::ALL
+            .iter()
+            .position(|&p| p == self.provider)
+            .unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Provider,
+            title: "Select Provider".into(),
+            items,
+            selected,
+        });
+    }
+
+    fn open_models(&mut self) {
+        let def = self.provider.definition();
+        let mut items: Vec<PickItem> = def
+            .models
+            .iter()
+            .map(|m| PickItem {
+                id: m.id.into(),
+                label: m.name.into(),
+                detail: if m.id == self.model {
+                    "active".into()
+                } else {
+                    m.id.into()
+                },
+            })
+            .collect();
+        // A model set by flag or env may not be in the registry; keep it pickable.
+        if !items.iter().any(|i| i.id == self.model) {
+            items.insert(
+                0,
+                PickItem {
+                    id: self.model.clone(),
+                    label: self.model.clone(),
+                    detail: "active".into(),
+                },
+            );
+        }
+        let selected = items.iter().position(|i| i.id == self.model).unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Model,
+            title: format!("Select model — {}", def.name),
+            items,
+            selected,
+        });
+    }
+
+    fn open_effort(&mut self) {
+        let items = ReasoningEffort::ALL
+            .iter()
+            .map(|&e| PickItem {
+                id: e.as_str().into(),
+                label: e.as_str().into(),
+                detail: if e == self.effort {
+                    "active".into()
+                } else {
+                    effort_description(e).into()
+                },
+            })
+            .collect();
+        let selected = ReasoningEffort::ALL
+            .iter()
+            .position(|&e| e == self.effort)
+            .unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Effort,
+            title: "Select reasoning effort".into(),
+            items,
+            selected,
+        });
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let picker = self.picker.as_mut()?;
+        let n = picker.items.len().max(1);
+        match key.code {
+            KeyCode::Up => picker.selected = (picker.selected + n - 1) % n,
+            KeyCode::Down => picker.selected = (picker.selected + 1) % n,
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Enter => {
+                let picker = self.picker.take()?;
+                let id = picker.items.get(picker.selected)?.id.clone();
+                return match picker.kind {
+                    PickerKind::Provider => self.use_provider(ProviderName::parse(&id)?),
+                    PickerKind::Model => Some(Action::UseModel(id)),
+                    PickerKind::Effort => {
+                        self.set_effort(id.parse().ok()?);
+                        None
+                    }
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn permission_key(&mut self, key: KeyEvent) {
+        let Some(current) = self.pending.front_mut() else {
+            return;
+        };
+        let n = current.options().len();
+        let choice = match key.code {
+            KeyCode::Up => {
+                current.selected = (current.selected + n - 1) % n;
+                None
+            }
+            KeyCode::Down => {
+                current.selected = (current.selected + 1) % n;
+                None
+            }
+            KeyCode::Enter => Some(current.selected),
+            KeyCode::Esc | KeyCode::Char('n') => Some(n - 1),
+            KeyCode::Char('y') => Some(0),
+            KeyCode::Char('a') if current.request.rule_key.is_some() => Some(1),
+            _ => None,
+        };
+        if let Some(index) = choice {
+            self.choose_permission(index);
+        }
+    }
+
+    fn choose_permission(&mut self, index: usize) {
+        let Some(mut current) = self.pending.pop_front() else {
+            return;
+        };
+        let with_always = current.request.rule_key.is_some();
+        let response = match index {
+            0 => PermissionResponse::Once,
+            1 if with_always => {
+                self.view.notice(format!(
+                    "always allowing {} {} this session",
+                    current.request.tool_name,
+                    current.request.rule_key.as_deref().unwrap_or_default()
+                ));
+                PermissionResponse::Always
+            }
+            _ => PermissionResponse::Deny,
+        };
+        if let Some(reply) = current.reply.take() {
+            // The run may have been cancelled meanwhile; nothing to tell then.
+            let _ = reply.send(response);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::view::ViewEntry;
+
+    fn app() -> App {
+        App::new(
+            ProviderName::OpenAI,
+            "gpt-4o-mini".into(),
+            "/tmp".into(),
+            PermissionMode::Manual,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn last_notice(app: &App) -> &str {
+        match app.view.entries.last() {
+            Some(ViewEntry::Notice(t)) => t,
+            other => panic!("expected notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submitting_text_records_the_user_turn() {
+        let mut a = app();
+        type_text(&mut a, "  fix the bug ");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Submit("fix the bug".into()))
+        );
+        assert!(a.input.is_empty());
+        assert_eq!(a.view.entries.len(), 1);
+    }
+
+    #[test]
+    fn editing_keys_move_the_cursor_over_chars() {
+        let mut a = app();
+        type_text(&mut a, "héllo wörld");
+        a.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(a.input, "héllo ");
+        a.on_key(key(KeyCode::Home));
+        a.on_key(key(KeyCode::Delete));
+        a.on_key(key(KeyCode::Right));
+        type_text(&mut a, "X");
+        assert_eq!(a.input, "éXllo ");
+        a.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(a.input, "llo ");
+    }
+
+    #[test]
+    fn enter_on_a_bare_token_runs_the_highlighted_suggestion() {
+        let mut a = app();
+        type_text(&mut a, "/e");
+        a.on_key(key(KeyCode::Down)); // effort -> exit
+        assert_eq!(a.on_key(key(KeyCode::Enter)), Some(Action::Quit));
+
+        let mut a = app();
+        type_text(&mut a, "/zz");
+        assert_eq!(a.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(last_notice(&a), "unknown command \"/zz\", try /help");
+    }
+
+    #[test]
+    fn tab_completes_the_suggestion() {
+        let mut a = app();
+        type_text(&mut a, "/mo");
+        a.on_key(key(KeyCode::Tab));
+        assert_eq!(a.input, "/model");
+        assert_eq!(a.cursor, 6);
+    }
+
+    #[test]
+    fn effort_command_sets_directly_or_opens_the_picker() {
+        let mut a = app();
+        type_text(&mut a, "/effort LOW");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.effort, ReasoningEffort::Low);
+        assert_eq!(last_notice(&a), "reasoning effort: low");
+
+        type_text(&mut a, "/effort");
+        a.on_key(key(KeyCode::Enter));
+        let picker = a.picker.as_ref().unwrap();
+        assert_eq!(picker.kind, PickerKind::Effort);
+        assert_eq!(picker.selected, 0, "highlight starts on the active level");
+        a.on_key(key(KeyCode::Up)); // wraps to max
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.effort, ReasoningEffort::Max);
+        assert!(a.picker.is_none());
+    }
+
+    #[test]
+    fn model_picker_lists_the_registry_and_keeps_an_unlisted_current_model() {
+        let mut a = app();
+        a.model = "custom-model".into();
+        type_text(&mut a, "/model");
+        a.on_key(key(KeyCode::Enter));
+        let picker = a.picker.clone().unwrap();
+        assert_eq!(picker.items[0].id, "custom-model");
+        assert_eq!(
+            picker.items.len(),
+            1 + ProviderName::OpenAI.definition().models.len()
+        );
+        a.on_key(key(KeyCode::Down));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::UseModel("gpt-4o".into()))
+        );
+        type_text(&mut a, "/model x-1");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::UseModel("x-1".into()))
+        );
+    }
+
+    #[test]
+    fn esc_closes_a_picker_and_shift_tab_cycles_modes() {
+        let mut a = app();
+        type_text(&mut a, "/provider");
+        a.on_key(key(KeyCode::Enter));
+        assert!(a.picker.is_some());
+        a.on_key(key(KeyCode::Esc));
+        assert!(a.picker.is_none());
+        a.on_key(key(KeyCode::BackTab));
+        assert_eq!(a.mode, PermissionMode::Plan);
+    }
+
+    #[test]
+    fn commands_with_unexpected_args_go_to_the_model() {
+        let mut a = app();
+        type_text(&mut a, "/help me please");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Submit("/help me please".into()))
+        );
+    }
+
+    #[test]
+    fn help_shows_command_and_key_panels() {
+        let mut a = app();
+        type_text(&mut a, "/help");
+        a.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(&a.view.entries[0], ViewEntry::Panel { title, .. } if title == "Commands")
+        );
+        assert!(matches!(&a.view.entries[1], ViewEntry::Panel { title, .. } if title == "Keys"));
+    }
+
+    fn pending(a: &mut App, rule_key: Option<&str>) -> oneshot::Receiver<PermissionResponse> {
+        let (tx, rx) = oneshot::channel();
+        a.pending.push_back(PendingPermission {
+            request: PermissionRequest {
+                tool_name: "run_bash".into(),
+                summary: "run `npm test`".into(),
+                rule_key: rule_key.map(Into::into),
+            },
+            selected: 0,
+            reply: Some(tx),
+        });
+        rx
+    }
+
+    #[test]
+    fn permission_prompt_answers_by_letter_and_by_arrows() {
+        let mut a = app();
+        let mut rx = pending(&mut a, Some("npm"));
+        a.on_key(key(KeyCode::Char('a')));
+        assert_eq!(rx.try_recv(), Ok(PermissionResponse::Always));
+        assert_eq!(last_notice(&a), "always allowing run_bash npm this session");
+
+        let mut rx = pending(&mut a, None);
+        a.on_key(key(KeyCode::Char('a'))); // no rule key: 'a' does nothing
+        assert!(rx.try_recv().is_err());
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Enter)); // second of two options = No
+        assert_eq!(rx.try_recv(), Ok(PermissionResponse::Deny));
+
+        let mut rx = pending(&mut a, Some("npm"));
+        a.on_key(key(KeyCode::Esc));
+        assert_eq!(rx.try_recv(), Ok(PermissionResponse::Deny));
+        assert!(a.pending.is_empty());
+    }
+
+    #[test]
+    fn while_busy_esc_cancels_and_typing_is_ignored() {
+        let mut a = app();
+        a.busy_since = Some(Instant::now());
+        type_text(&mut a, "x");
+        assert!(a.input.is_empty());
+        a.on_key(key(KeyCode::Char('v')));
+        assert!(a.verbose);
+        assert_eq!(a.on_key(key(KeyCode::Esc)), Some(Action::Cancel));
+    }
+}

@@ -21,6 +21,7 @@ pub struct ModelDefinition {
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderDefinition {
     pub id: ProviderName,
+    pub name: &'static str,
     pub default_model: &'static str,
     pub models: &'static [ModelDefinition],
 }
@@ -49,6 +50,7 @@ const fn model(
 pub const PROVIDERS: &[ProviderDefinition] = &[
     ProviderDefinition {
         id: ProviderName::OpenAI,
+        name: "OpenAI",
         default_model: "gpt-4o-mini",
         models: &[
             model("gpt-4o", "GPT-4o", 128_000, true, false),
@@ -60,6 +62,7 @@ pub const PROVIDERS: &[ProviderDefinition] = &[
     },
     ProviderDefinition {
         id: ProviderName::Anthropic,
+        name: "Anthropic",
         default_model: "claude-sonnet-4-5",
         models: &[
             model(
@@ -81,6 +84,7 @@ pub const PROVIDERS: &[ProviderDefinition] = &[
     },
     ProviderDefinition {
         id: ProviderName::Gemini,
+        name: "Gemini",
         default_model: "gemini-2.5-flash",
         models: &[
             model(
@@ -101,6 +105,7 @@ pub const PROVIDERS: &[ProviderDefinition] = &[
     },
     ProviderDefinition {
         id: ProviderName::Glm,
+        name: "GLM",
         default_model: "glm-4.6",
         models: &[
             model("glm-4.6", "GLM-4.6", 200_000, false, false),

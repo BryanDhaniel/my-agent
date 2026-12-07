@@ -7,7 +7,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::oneshot;
 
-use super::commands::{SLASH_COMMANDS, is_command_token, suggest};
+use super::commands::{SLASH_COMMANDS, SlashCommand, is_command_token, suggest};
 use super::view::{ChatViewState, PanelRow};
 use crate::config::ProviderName;
 use crate::permissions::{PermissionMode, PermissionRequest, PermissionResponse};
@@ -118,6 +118,8 @@ pub struct App {
     pub suggestion: usize,
     pub picker: Option<Picker>,
     pub key_entry: Option<KeyEntry>,
+    /// The project's skills, offered after the built-in commands.
+    pub skills: Vec<SlashCommand>,
     pub pending: VecDeque<PendingPermission>,
     pub mode: PermissionMode,
     pub effort: ReasoningEffort,
@@ -140,6 +142,7 @@ impl App {
             suggestion: 0,
             picker: None,
             key_entry: None,
+            skills: Vec::new(),
             pending: VecDeque::new(),
             mode,
             effort: ReasoningEffort::High,
@@ -198,7 +201,7 @@ impl App {
             return None;
         }
 
-        let suggestions = suggest(&self.input);
+        let suggestions = suggest(&self.input, &self.skills);
         if !suggestions.is_empty() {
             let n = suggestions.len();
             match key.code {
@@ -309,23 +312,34 @@ impl App {
         }
         // A bare token like "/" or "/mo": Enter runs the highlighted suggestion.
         if is_command_token(&trimmed) {
-            let suggestions = suggest(&trimmed);
-            let pick = suggestions.get(self.suggestion.min(suggestions.len().saturating_sub(1)));
+            let suggestions = suggest(&trimmed, &self.skills);
+            let pick = suggestions
+                .get(self.suggestion.min(suggestions.len().saturating_sub(1)))
+                .map(|c| format!("/{}", c.name));
             self.set_input(String::new());
             return match pick {
-                Some(c) => self.execute_command(&format!("/{}", c.name)).flatten(),
+                Some(command) => match self.execute_command(&command) {
+                    Some(action) => action,
+                    // A skill: sent to the agent, which activates it.
+                    None => self.send(command),
+                },
                 None => {
-                    self.view
-                        .notice(format!("unknown command \"{trimmed}\", try /help"));
+                    self.view.notice(format!(
+                        "unknown command \"{trimmed}\", try /help or /skills"
+                    ));
                     None
                 }
             };
         }
         self.set_input(String::new());
+        self.send(trimmed)
+    }
+
+    fn send(&mut self, text: String) -> Option<Action> {
         self.view.error = None;
         self.scroll = 0;
-        self.view.push_user(&trimmed);
-        Some(Action::Submit(trimmed))
+        self.view.push_user(&text);
+        Some(Action::Submit(text))
     }
 
     /// `None` when `command` is not a built-in; otherwise the action it needs.
@@ -357,6 +371,10 @@ impl App {
             }
             "/new" if exact => Some(Action::NewConversation),
             "/session" if exact => Some(Action::OpenSessions),
+            "/skills" if exact => {
+                self.show_skills();
+                None
+            }
             "/verbose" if exact => {
                 self.verbose = !self.verbose;
                 self.view.notice(format!(
@@ -503,6 +521,25 @@ impl App {
     fn set_effort(&mut self, level: ReasoningEffort) {
         self.effort = level;
         self.view.notice(format!("reasoning effort: {level}"));
+    }
+
+    fn show_skills(&mut self) {
+        if self.skills.is_empty() {
+            self.view.notice(
+                "no skills found, add a directory containing SKILL.md under skills/ or .agents/skills/",
+            );
+            return;
+        }
+        let mut rows: Vec<PanelRow> = self
+            .skills
+            .iter()
+            .map(|c| PanelRow {
+                label: format!("/{}", c.name),
+                detail: c.description.into(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.label.cmp(&b.label));
+        self.view.panel(&format!("Skills ({})", rows.len()), rows);
     }
 
     fn show_help(&mut self) {
@@ -791,6 +828,32 @@ mod tests {
     }
 
     #[test]
+    fn skills_are_suggested_listed_and_sent_to_the_agent() {
+        let mut a = app();
+        a.execute_command("/skills");
+        assert!(last_notice(&a).starts_with("no skills found"));
+        a.skills = vec![SlashCommand {
+            name: "grill-me",
+            description: "Grill the plan",
+        }];
+        a.execute_command("/skills");
+        assert!(
+            matches!(a.view.entries.last(), Some(ViewEntry::Panel { title, rows }) if title == "Skills (1)" && rows[0].label == "/grill-me")
+        );
+
+        type_text(&mut a, "/gri");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Submit("/grill-me".into()))
+        );
+        type_text(&mut a, "/grill-me my plan");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Submit("/grill-me my plan".into()))
+        );
+    }
+
+    #[test]
     fn key_entry_rejects_empty_masks_paste_and_cancels() {
         let mut a = app();
         a.start_key_entry(ProviderName::Glm);
@@ -934,7 +997,10 @@ mod tests {
         let mut a = app();
         type_text(&mut a, "/zz");
         assert_eq!(a.on_key(key(KeyCode::Enter)), None);
-        assert_eq!(last_notice(&a), "unknown command \"/zz\", try /help");
+        assert_eq!(
+            last_notice(&a),
+            "unknown command \"/zz\", try /help or /skills"
+        );
     }
 
     #[test]

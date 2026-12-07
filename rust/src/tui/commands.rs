@@ -6,7 +6,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-/// In display order. `/skills` arrives with its phase.
+/// In display order.
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "help",
@@ -33,6 +33,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "set reasoning effort (low, medium, high, xhigh, max)",
     },
     SlashCommand {
+        name: "skills",
+        description: "list available skills",
+    },
+    SlashCommand {
         name: "verbose",
         description: "toggle full tool output",
     },
@@ -49,14 +53,30 @@ pub fn is_command_token(value: &str) -> bool {
         .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
+impl SlashCommand {
+    /// Skills as commands, after the built-ins in suggestions.
+    pub fn from_skills(skills: &[crate::skills::Skill]) -> Vec<SlashCommand> {
+        // shortcut: leaks the names once at startup; fine while skills are not reloaded.
+        let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
+        skills
+            .iter()
+            .map(|s| SlashCommand {
+                name: leak(&s.name),
+                description: leak(&s.description),
+            })
+            .collect()
+    }
+}
+
 /// Suggestions for the current input; active only for a bare command token.
-pub fn suggest(value: &str) -> Vec<&'static SlashCommand> {
+pub fn suggest<'a>(value: &str, skills: &'a [SlashCommand]) -> Vec<&'a SlashCommand> {
     if !is_command_token(value) {
         return Vec::new();
     }
     let typed = value[1..].to_ascii_lowercase();
     SLASH_COMMANDS
         .iter()
+        .chain(skills)
         .filter(|c| c.name.starts_with(&typed))
         .collect()
 }
@@ -66,7 +86,7 @@ mod tests {
     use super::*;
 
     fn names(value: &str) -> Vec<&'static str> {
-        suggest(value).iter().map(|c| c.name).collect()
+        suggest(value, &[]).iter().map(|c| c.name).collect()
     }
 
     #[test]

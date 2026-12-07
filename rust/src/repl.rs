@@ -97,7 +97,10 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
     let id = log.id().to_string();
     let (messages, summary) = resumed.map_or((Vec::new(), None), |s| (s.messages, s.summary));
     let mut runtime = Runtime::new(&cfg, gate, cwd.clone(), log, summary);
-    let mut history = crate::initial_history(&cwd);
+    for warning in &runtime.skills.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let mut history = crate::initial_history(&cwd, &runtime.skills);
     if !messages.is_empty() {
         eprintln!("resumed session {id}, {} messages", messages.len());
     }

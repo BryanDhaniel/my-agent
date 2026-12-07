@@ -11,6 +11,7 @@ mod repl;
 mod runtime;
 mod security;
 mod session;
+mod skills;
 mod tui;
 
 use std::io::IsTerminal as _;
@@ -25,9 +26,13 @@ const PERMISSION_CONSTRAINTS: &str = "## Permissions
 - Never ask for secrets, API keys or tokens, and never write them to files or memory.";
 
 /// The messages every conversation starts with.
-pub fn initial_history(cwd: &Path) -> Vec<ChatMessage> {
+pub fn initial_history(cwd: &Path, skills: &skills::SkillRegistry) -> Vec<ChatMessage> {
+    let mut prompt = build_system_prompt(cwd, &top_level_listing(cwd));
+    if let Some(catalog) = skills.catalog() {
+        prompt = format!("{prompt}\n\n{catalog}");
+    }
     vec![
-        ChatMessage::system(build_system_prompt(cwd, &top_level_listing(cwd))),
+        ChatMessage::system(prompt),
         ChatMessage::system(PERMISSION_CONSTRAINTS),
     ]
 }

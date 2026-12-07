@@ -157,7 +157,7 @@ impl ChatViewState {
 }
 
 /// Keep `limit` chars, replacing the tail with `…` when cut.
-fn ellipsize(text: &str, limit: usize) -> String {
+pub(super) fn ellipsize(text: &str, limit: usize) -> String {
     if text.chars().count() > limit {
         format!("{}…", text.chars().take(limit - 3).collect::<String>())
     } else {

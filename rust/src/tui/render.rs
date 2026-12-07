@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthChar;
 use super::app::{App, KeyEntry, PendingPermission, Picker, effort_glyph};
 use super::commands::suggest;
 use super::theme::{self, INDENT, paper_width, wrap_paper};
-use super::view::{Role, ToolStatus, ToolView, ViewEntry};
+use super::view::{Role, ToolStatus, ToolView, ViewEntry, ellipsize};
 use crate::permissions::PermissionMode;
 
 type L = Line<'static>;
@@ -605,8 +605,10 @@ fn composer_lines(app: &App, width: usize) -> (Vec<L>, (usize, usize)) {
     (lines, cursor)
 }
 
-fn suggestion_lines(app: &App) -> Vec<L> {
-    let suggestions = suggest(&app.input);
+const MAX_SUGGESTIONS: usize = 8;
+
+fn suggestion_lines(app: &App, width: usize) -> Vec<L> {
+    let suggestions = suggest(&app.input, &app.skills);
     if suggestions.is_empty() {
         return Vec::new();
     }
@@ -615,9 +617,16 @@ fn suggestion_lines(app: &App) -> Vec<L> {
         .map(|c| c.name.len() + 1)
         .max()
         .unwrap_or(0);
+    // A window that follows the selection, so dozens of skills fit.
+    let first = app
+        .suggestion
+        .saturating_sub(MAX_SUGGESTIONS - 1)
+        .min(suggestions.len().saturating_sub(MAX_SUGGESTIONS));
     let mut lines: Vec<L> = suggestions
         .iter()
         .enumerate()
+        .skip(first)
+        .take(MAX_SUGGESTIONS)
         .map(|(i, c)| {
             let active = i == app.suggestion;
             let caret = if active {
@@ -635,8 +644,12 @@ fn suggestion_lines(app: &App) -> Vec<L> {
                         theme::dim()
                     },
                 ),
+                // One line each: skill descriptions run long.
                 Span::styled(
-                    c.description,
+                    ellipsize(
+                        c.description,
+                        width.saturating_sub(INDENT + name_width + 4).max(8),
+                    ),
                     if active {
                         theme::strong()
                     } else {
@@ -699,7 +712,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(pending) = app.pending.front() {
         bottom.extend(permission_lines(pending, width));
     } else if !app.busy() {
-        bottom.extend(suggestion_lines(app));
+        bottom.extend(suggestion_lines(app, width));
         let (lines, (row, col)) = composer_lines(app, width);
         cursor = Some((bottom.len() + row, col));
         bottom.extend(lines);

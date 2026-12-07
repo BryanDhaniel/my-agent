@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::credentials::{Credentials, SelectionStore};
 use crate::session::{self, Session, SessionLog, SessionStore};
+use commands::SlashCommand;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -191,7 +192,7 @@ impl Controller {
         let store = self.store();
         *self.runtime.session.lock().unwrap() = SessionLog::fresh(store);
         self.runtime.context.lock().unwrap().restore(None);
-        self.history = crate::initial_history(&self.runtime.cwd);
+        self.history = crate::initial_history(&self.runtime.cwd, &self.runtime.skills);
         self.app.view = Default::default();
         self.app.scroll = 0;
     }
@@ -205,7 +206,7 @@ impl Controller {
             .lock()
             .unwrap()
             .restore(session.summary);
-        self.history = crate::initial_history(&self.runtime.cwd);
+        self.history = crate::initial_history(&self.runtime.cwd, &self.runtime.skills);
         self.history.extend(session.messages.iter().cloned());
         self.app.view = Default::default();
         self.app.scroll = 0;
@@ -311,12 +312,17 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
             mode,
         ),
         runtime: Runtime::new(&cfg, gate.clone(), cwd.clone(), log, None),
-        history: crate::initial_history(&cwd),
+        history: Vec::new(),
         gate,
         turn: None,
         tx,
         quit: false,
     };
+    ctl.history = crate::initial_history(&cwd, &ctl.runtime.skills);
+    ctl.app.skills = SlashCommand::from_skills(ctl.runtime.skills.list());
+    for warning in &ctl.runtime.skills.warnings {
+        ctl.app.view.notice(format!("✗ {warning}"));
+    }
     if let Some(session) = resumed {
         ctl.resume(session, "resumed");
     }

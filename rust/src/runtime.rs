@@ -19,6 +19,7 @@ use crate::providers::create_provider;
 use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
 use crate::security::{SecurityManager, SecurityPolicy};
 use crate::session::SessionLog;
+use crate::skills::SkillRegistry;
 use std::sync::Mutex;
 
 pub const MAX_TURNS: usize = 25;
@@ -91,6 +92,8 @@ pub struct Runtime {
     pub memory: Arc<Mutex<MemoryManager>>,
     /// Where completed runs are recorded.
     pub session: Arc<Mutex<SessionLog>>,
+    /// The project's skills; `/name` activates one.
+    pub skills: Arc<SkillRegistry>,
     pub cwd: PathBuf,
     pub max_turns: usize,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -119,6 +122,7 @@ impl Runtime {
             context: Arc::new(Mutex::new(context)),
             memory: Arc::new(Mutex::new(MemoryManager::load(&cwd))),
             session: Arc::new(Mutex::new(session)),
+            skills: Arc::new(SkillRegistry::load(&cwd)),
             cwd,
             max_turns: MAX_TURNS,
             reasoning_effort: None,
@@ -143,6 +147,21 @@ impl Runtime {
             .iter()
             .rposition(|m| matches!(m, ChatMessage::User { .. }))
             .unwrap_or(history.len());
+        // `/skill rest`: the skill's instructions become context for the
+        // rest of the conversation and only `rest` stays in the transcript.
+        if let Some(ChatMessage::User { content }) = history.get_mut(start)
+            && let Some((skill, ask)) = self.skills.expand(content)
+        {
+            self.context
+                .lock()
+                .unwrap()
+                .add_skill(&skill.name, &skill.instructions);
+            on_event(AgentEvent::Notice(format!(
+                "skill · {} activated",
+                skill.name
+            )));
+            *content = ask;
+        }
         let task = history
             .get(start)
             .map_or("", ChatMessage::content)
@@ -487,6 +506,16 @@ mod tests {
         cwd: &std::path::Path,
         max_turns: usize,
     ) -> (RunOutcome, Vec<ChatMessage>, Vec<String>) {
+        run_prompt(provider, gate, cwd, max_turns, "go").await
+    }
+
+    async fn run_prompt(
+        provider: Arc<Scripted>,
+        gate: Arc<dyn PermissionGate>,
+        cwd: &std::path::Path,
+        max_turns: usize,
+        prompt: &str,
+    ) -> (RunOutcome, Vec<ChatMessage>, Vec<String>) {
         let runtime = Runtime {
             provider,
             registry: Arc::new(default_registry()),
@@ -500,11 +529,12 @@ mod tests {
             session: Arc::new(Mutex::new(SessionLog::fresh(SessionStore::new(
                 cwd.join("sessions"),
             )))),
+            skills: Arc::new(SkillRegistry::load(cwd)),
             cwd: cwd.into(),
             max_turns,
             reasoning_effort: None,
         };
-        let mut history = vec![ChatMessage::user("go")];
+        let mut history = vec![ChatMessage::user(prompt)];
         let mut events = Vec::new();
         let outcome = runtime
             .run(&mut history, &mut |e| events.push(format!("{e:?}")))
@@ -546,6 +576,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slash_skill_becomes_context_and_only_the_rest_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("skills/g")).unwrap();
+        std::fs::write(
+            dir.path().join("skills/g/SKILL.md"),
+            "---\nname: grill\ndescription: d\n---\nAsk hard questions.",
+        )
+        .unwrap();
+        let provider = Scripted::new(vec![text("ok")]);
+        let (_, history, events) = run_prompt(
+            provider.clone(),
+            Arc::new(DenyAllGate),
+            dir.path(),
+            MAX_TURNS,
+            "/grill my plan",
+        )
+        .await;
+        assert_eq!(history[0].content(), "my plan");
+        assert!(
+            events.contains(&r#"Notice("skill · grill activated")"#.to_string()),
+            "{events:?}"
+        );
+        let seen = provider.seen.lock().unwrap();
+        assert!(
+            seen[0]
+                .iter()
+                .any(|m| m.content() == "## Skill: grill\n\nAsk hard questions.")
+        );
+    }
+
+    #[tokio::test]
     async fn remembers_across_runs_and_recalls_for_a_related_task() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Scripted::new(vec![text("noted"), text("fridays")]);
@@ -562,6 +623,7 @@ mod tests {
             session: Arc::new(Mutex::new(SessionLog::fresh(SessionStore::new(
                 dir.path().join("sessions"),
             )))),
+            skills: Arc::new(SkillRegistry::load(dir.path())),
             cwd: dir.path().into(),
             max_turns: MAX_TURNS,
             reasoning_effort: None,

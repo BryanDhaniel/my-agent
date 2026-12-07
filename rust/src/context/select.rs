@@ -3,7 +3,8 @@
 //! (descending) then a greedy fill, so the same context always produces the
 //! same request:
 //!
-//!   system instructions > compacted summary > active task > memories >
+//!   system instructions > compacted summary > active task > skills >
+//!   memories >
 //!   newest Turn Group … oldest
 //!
 //! A Turn Group is never split: a Tool Result stays with its Tool Call.
@@ -15,6 +16,7 @@ pub enum Kind {
     System,
     Summary,
     Task,
+    Skill,
     Memory,
     Conversation,
 }
@@ -25,6 +27,7 @@ impl Kind {
             Self::System => 1_000,
             Self::Summary => 950,
             Self::Task => 900,
+            Self::Skill => 800,
             Self::Memory => 700,
             Self::Conversation => CONVERSATION_PRIORITY_NEWEST,
         }

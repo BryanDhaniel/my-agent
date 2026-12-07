@@ -15,6 +15,7 @@ pub use summary::Summary;
 const DEFAULT_MAX_TOKENS: usize = 96_000;
 const DEFAULT_RESERVED_OUTPUT_TOKENS: usize = 8_000;
 const SYSTEM_SHARE: f64 = 0.15;
+const SKILL_SHARE: f64 = 0.1;
 const MEMORY_SHARE: f64 = 0.1;
 /// The system share is split between instruction kinds so they cannot
 /// crowd out the conversation together.
@@ -39,6 +40,7 @@ pub struct Budget {
     /// Tokens available for input: the window minus the reply reservation.
     pub input: usize,
     pub system: usize,
+    pub skills: usize,
     pub memory: usize,
     pub conversation: usize,
 }
@@ -47,12 +49,14 @@ impl Budget {
     pub fn new(max_tokens: usize, reserved_output: usize) -> Self {
         let input = max_tokens.saturating_sub(reserved_output);
         let system = (input as f64 * SYSTEM_SHARE) as usize;
+        let skills = (input as f64 * SKILL_SHARE) as usize;
         let memory = (input as f64 * MEMORY_SHARE) as usize;
         Self {
             input,
             system,
+            skills,
             memory,
-            conversation: (input - system - memory).max(1),
+            conversation: (input - system - skills - memory).max(1),
         }
     }
 
@@ -62,6 +66,7 @@ impl Budget {
             Kind::System => share(SYSTEM_SPLIT),
             Kind::Summary => share(SUMMARY_SPLIT),
             Kind::Task => share(TASK_SPLIT),
+            Kind::Skill => self.skills,
             Kind::Memory => self.memory,
             // Selected last, so it gets exactly what the others left.
             Kind::Conversation => self.input,
@@ -80,6 +85,8 @@ pub struct MemoryContext {
 pub struct ContextManager {
     budget: Budget,
     task: Option<String>,
+    /// Active skills: they last for the conversation, not just one run.
+    skills: Vec<(String, String)>,
     memories: Vec<MemoryContext>,
     summary: Option<Summary>,
 }
@@ -98,9 +105,17 @@ impl ContextManager {
         Self {
             budget,
             task: None,
+            skills: Vec::new(),
             memories: Vec::new(),
             summary: None,
         }
+    }
+
+    /// Activate a skill for the rest of the conversation (replacing an
+    /// earlier activation of the same name).
+    pub fn add_skill(&mut self, name: &str, instructions: &str) {
+        self.skills.retain(|(n, _)| n != name);
+        self.skills.push((name.into(), instructions.into()));
     }
 
     /// The per-run sources: what the agent is working on and what it recalled.
@@ -180,7 +195,7 @@ impl ContextManager {
                 priority: kind.base_priority(),
                 tokens: estimate_tokens(&text),
                 messages: vec![ChatMessage::system(text)],
-                droppable: kind == Kind::Memory,
+                droppable: matches!(kind, Kind::Skill | Kind::Memory),
             })
         };
 
@@ -198,6 +213,9 @@ impl ContextManager {
         }
         if let Some(task) = &self.task {
             instruction(Kind::Task, format!("## Active task\n{task}"));
+        }
+        for (name, instructions) in &self.skills {
+            instruction(Kind::Skill, format!("## Skill: {name}\n\n{instructions}"));
         }
         for memory in &self.memories {
             instruction(Kind::Memory, render_memory(memory));
@@ -312,7 +330,8 @@ mod tests {
         messages.iter().map(ChatMessage::content).collect()
     }
 
-    /// A tiny window: 1,000 input tokens → 150 system, 100 memory, 750 conversation.
+    /// A tiny window: 1,000 input tokens → 150 system, 100 skills, 100 memory,
+    /// 650 conversation.
     fn small() -> ContextManager {
         ContextManager::new(Budget::new(1_100, 100))
     }
@@ -325,8 +344,9 @@ mod tests {
             Budget {
                 input: 1_000,
                 system: 150,
+                skills: 100,
                 memory: 100,
-                conversation: 750
+                conversation: 650
             }
         );
         assert_eq!(

@@ -4,6 +4,7 @@ mod agent;
 mod config;
 mod context;
 mod credentials;
+mod mcp;
 mod memory;
 mod permissions;
 mod providers;

@@ -318,6 +318,9 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
         tx,
         quit: false,
     };
+    for line in ctl.runtime.attach_mcp().await {
+        ctl.app.view.notice(line);
+    }
     ctl.history = crate::initial_history(&cwd, &ctl.runtime.skills);
     ctl.app.skills = SlashCommand::from_skills(ctl.runtime.skills.list());
     for warning in &ctl.runtime.skills.warnings {

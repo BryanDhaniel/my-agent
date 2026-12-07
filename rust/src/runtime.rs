@@ -129,6 +129,30 @@ impl Runtime {
         }
     }
 
+    /// Start the project's MCP servers and offer their tools. Configuring a
+    /// server is the consent that allowlists its tools for the security
+    /// policy; each call still passes the Permission Gate. Returns one line
+    /// per server, plus any tool that could not be registered.
+    pub async fn attach_mcp(&mut self) -> Vec<String> {
+        let (tools, mut lines) =
+            crate::mcp::connect_all(&self.cwd, &self.security.safe_env()).await;
+        if tools.is_empty() {
+            return lines;
+        }
+        let mut registry = default_registry();
+        let mut policy = SecurityPolicy::default_for(&self.cwd, self.security.mode());
+        for tool in tools {
+            let name = tool.name();
+            match registry.register(tool) {
+                Ok(()) => policy.mcp.allowed_tools.push(name.into()),
+                Err(e) => lines.push(format!("mcp · {e}")),
+            }
+        }
+        self.registry = Arc::new(registry);
+        self.security = Arc::new(SecurityManager::new(policy));
+        lines
+    }
+
     /// Run until the model stops calling tools. Messages it produces are
     /// appended to `history` as they happen. Cancel by dropping the future;
     /// the caller then owns restoring `history` to a consistent state.

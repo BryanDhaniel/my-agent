@@ -1,5 +1,6 @@
 //! Command-line flags, `.env` loading and provider/model/key resolution.
 
+use crate::credentials::{Credentials, SelectionStore};
 use crate::security::SecurityMode;
 use std::path::Path;
 
@@ -52,8 +53,9 @@ impl ProviderName {
     }
 
     /// True when the provider's API key is set (environment or .env files).
+    /// A key is available, from the credential store or the environment.
     pub fn configured(self) -> bool {
-        env_non_empty(self.api_key_env()).is_some()
+        Credentials::default().resolve(self).is_some()
     }
 }
 
@@ -160,29 +162,40 @@ fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+/// Provider: `--provider`, `MY_AGENT_PROVIDER`, the saved selection (if
+/// it still has a key), the first configured provider, then openai. Model:
+/// `--model`, `MY_AGENT_MODEL`, the saved model for that provider, then its
+/// default. The key may be empty: the TUI still starts so /provider can add
+/// one.
 pub fn load_config(flags: &CliFlags) -> Result<AgentConfig, String> {
-    let name = flags
+    let saved = SelectionStore::default().load();
+    let provider = match flags
         .provider
         .clone()
-        .or_else(|| env_non_empty("MY_AGENT_PROVIDER"));
-    let name = name.as_deref().unwrap_or("openai");
-    let provider = ProviderName::parse(name).ok_or_else(|| {
-        let all: Vec<_> = ProviderName::ALL.iter().map(|p| p.as_str()).collect();
-        format!("Unknown provider \"{name}\" — expected {}", all.join(" | "))
-    })?;
+        .or_else(|| env_non_empty("MY_AGENT_PROVIDER"))
+    {
+        Some(name) => ProviderName::parse(&name).ok_or_else(|| {
+            let all: Vec<_> = ProviderName::ALL.iter().map(|p| p.as_str()).collect();
+            format!("Unknown provider \"{name}\" — expected {}", all.join(" | "))
+        })?,
+        None => saved
+            .as_ref()
+            .map(|(p, _)| *p)
+            .filter(|p| p.configured())
+            .or_else(|| ProviderName::ALL.into_iter().find(|p| p.configured()))
+            .unwrap_or(ProviderName::OpenAI),
+    };
 
-    let api_key = env_non_empty(provider.api_key_env()).ok_or_else(|| {
-        format!(
-            "Missing API key for {}. Export {} and try again.",
-            provider.as_str(),
-            provider.api_key_env()
-        )
-    })?;
+    let api_key = Credentials::default()
+        .resolve(provider)
+        .map(|(key, _)| key)
+        .unwrap_or_default();
 
     let model = flags
         .model
         .clone()
         .or_else(|| env_non_empty("MY_AGENT_MODEL"))
+        .or_else(|| saved.filter(|(p, _)| *p == provider).map(|(_, m)| m))
         .unwrap_or_else(|| provider.default_model().to_string());
 
     let security_mode = SecurityMode::resolve(flags.security_mode.as_deref())?;

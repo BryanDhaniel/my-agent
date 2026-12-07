@@ -3,6 +3,7 @@
 mod agent;
 mod config;
 mod context;
+mod credentials;
 mod memory;
 mod permissions;
 mod providers;
@@ -95,6 +96,14 @@ fn main() -> std::process::ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     // The TUI needs a real terminal on both ends; pipes get the line REPL.
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !interactive && cfg.api_key.is_empty() {
+        eprintln!(
+            "Missing API key for {}. Export {} or run my-agent in a terminal and use /provider.",
+            cfg.provider.as_str(),
+            cfg.provider.api_key_env()
+        );
+        return std::process::ExitCode::FAILURE;
+    }
     let result = if interactive {
         runtime.block_on(tui::run(flags, cfg))
     } else {

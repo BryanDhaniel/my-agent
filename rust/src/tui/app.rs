@@ -19,7 +19,11 @@ pub enum Action {
     Submit(String),
     Cancel,
     Quit,
-    UseProvider(ProviderName),
+    /// Make `provider`/`model` the selection for new runs.
+    Activate(ProviderName, String),
+    /// Store an API key, then continue setup with model selection.
+    SaveKey(ProviderName, String),
+    RemoveCredential(ProviderName),
     UseModel(String),
     NewConversation,
     OpenSessions,
@@ -55,6 +59,20 @@ pub enum PickerKind {
     Model,
     Effort,
     Session,
+    /// Use / change key / select model / remove, for a configured provider.
+    ProviderMenu(ProviderName),
+    /// The model step of setup, for a provider that may not be active yet.
+    SetupModel(ProviderName),
+    ConfirmRemove(ProviderName),
+}
+
+/// Masked API key entry. The key lives here only until Enter hands it to
+/// the credential store; it is never shown, logged or put in the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyEntry {
+    pub provider: ProviderName,
+    pub value: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +117,7 @@ pub struct App {
     pub cursor: usize,
     pub suggestion: usize,
     pub picker: Option<Picker>,
+    pub key_entry: Option<KeyEntry>,
     pub pending: VecDeque<PendingPermission>,
     pub mode: PermissionMode,
     pub effort: ReasoningEffort,
@@ -120,6 +139,7 @@ impl App {
             cursor: 0,
             suggestion: 0,
             picker: None,
+            key_entry: None,
             pending: VecDeque::new(),
             mode,
             effort: ReasoningEffort::High,
@@ -158,6 +178,9 @@ impl App {
                 return None;
             }
             _ => {}
+        }
+        if self.key_entry.is_some() {
+            return self.key_entry_key(key);
         }
         if self.picker.is_some() {
             return self.picker_key(key);
@@ -200,6 +223,13 @@ impl App {
 
     /// Bracketed paste lands in the input as-is.
     pub fn on_paste(&mut self, text: &str) {
+        if let Some(entry) = &mut self.key_entry {
+            entry
+                .value
+                .extend(text.chars().filter(|c| !c.is_whitespace()));
+            entry.error = None;
+            return;
+        }
         if self.picker.is_none() && self.pending.is_empty() && !self.busy() {
             self.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
         }
@@ -305,7 +335,7 @@ impl App {
         let arg = words.next();
         let exact = arg.is_none();
         Some(match head {
-            "/provider" => self.provider_command(arg),
+            "/provider" => self.provider_command(arg, words.next()),
             "/model" => match arg {
                 Some(id) => Some(Action::UseModel(id.to_string())),
                 None => {
@@ -339,32 +369,135 @@ impl App {
         })
     }
 
-    fn provider_command(&mut self, arg: Option<&str>) -> Option<Action> {
-        let Some(id) = arg else {
-            self.open_providers();
-            return None;
-        };
-        match ProviderName::parse(id) {
-            None => {
-                self.view
+    fn provider_command(&mut self, arg: Option<&str>, target: Option<&str>) -> Option<Action> {
+        let parse = |app: &mut Self, id: &str| {
+            let provider = ProviderName::parse(id);
+            if provider.is_none() {
+                app.view
                     .notice(format!("unknown provider \"{id}\", try /provider"));
-                None
             }
-            Some(p) => self.use_provider(p),
+            provider
+        };
+        match (arg, target) {
+            (None, _) => self.open_providers(),
+            (Some("remove"), None) => self.view.notice("usage: /provider remove <provider>"),
+            (Some("remove"), Some(id)) => {
+                let provider = parse(self, id)?;
+                self.open_confirm_remove(provider);
+            }
+            (Some(id), _) => {
+                let provider = parse(self, id)?;
+                if provider.configured() {
+                    self.open_provider_menu(provider);
+                } else {
+                    self.start_key_entry(provider);
+                }
+            }
         }
+        None
     }
 
-    fn use_provider(&mut self, provider: ProviderName) -> Option<Action> {
-        if provider.configured() {
-            return Some(Action::UseProvider(provider));
+    pub fn start_key_entry(&mut self, provider: ProviderName) {
+        self.picker = None;
+        self.key_entry = Some(KeyEntry {
+            provider,
+            value: String::new(),
+            error: None,
+        });
+    }
+
+    fn key_entry_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let entry = self.key_entry.as_mut()?;
+        match key.code {
+            KeyCode::Esc => {
+                self.key_entry = None;
+                self.view.notice("Provider setup cancelled.");
+            }
+            KeyCode::Enter if entry.value.trim().is_empty() => {
+                entry.error = Some("the API key cannot be empty".into());
+            }
+            KeyCode::Enter => {
+                let entry = self.key_entry.take()?;
+                return Some(Action::SaveKey(entry.provider, entry.value));
+            }
+            KeyCode::Backspace => {
+                entry.value.pop();
+                entry.error = None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                entry.value.push(c);
+                entry.error = None;
+            }
+            _ => {}
         }
-        // shortcut: no in-app key entry yet; keys come from the environment until the credentials phase.
-        self.view.notice(format!(
-            "✗ {} is not configured: set {} (shell or .env.local) and restart",
-            provider.definition().name,
-            provider.api_key_env()
-        ));
         None
+    }
+
+    /// The model step of setup; picking one activates `provider`.
+    pub fn open_setup_models(&mut self, provider: ProviderName) {
+        let def = provider.definition();
+        let current = if provider == self.provider {
+            self.model.as_str()
+        } else {
+            def.default_model
+        };
+        let items: Vec<PickItem> = def
+            .models
+            .iter()
+            .map(|m| PickItem {
+                id: m.id.into(),
+                label: m.name.into(),
+                detail: m.id.into(),
+            })
+            .collect();
+        let selected = def.models.iter().position(|m| m.id == current).unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::SetupModel(provider),
+            title: format!("Select model — {}", def.name),
+            items,
+            selected,
+        });
+    }
+
+    fn open_provider_menu(&mut self, provider: ProviderName) {
+        let item = |id: &str, label: &str| PickItem {
+            id: id.into(),
+            label: label.into(),
+            detail: String::new(),
+        };
+        self.picker = Some(Picker {
+            kind: PickerKind::ProviderMenu(provider),
+            title: provider.definition().name.into(),
+            items: vec![
+                item("use", "Use current configuration"),
+                item("key", "Change API key"),
+                item("model", "Select model"),
+                item("remove", "Remove configuration"),
+                item("cancel", "Cancel"),
+            ],
+            selected: 0,
+        });
+    }
+
+    fn open_confirm_remove(&mut self, provider: ProviderName) {
+        let name = provider.definition().name;
+        self.picker = Some(Picker {
+            kind: PickerKind::ConfirmRemove(provider),
+            title: format!("Remove {name} configuration?"),
+            items: vec![
+                PickItem {
+                    id: "cancel".into(),
+                    label: "No, keep it".into(),
+                    detail: String::new(),
+                },
+                PickItem {
+                    id: "remove".into(),
+                    label: "Yes, remove the stored API key".into(),
+                    detail: String::new(),
+                },
+            ],
+            selected: 0,
+        });
     }
 
     fn set_effort(&mut self, level: ReasoningEffort) {
@@ -408,7 +541,7 @@ impl App {
                 detail: match (p.configured(), p == self.provider) {
                     (true, true) => "configured · active".into(),
                     (true, false) => "configured".into(),
-                    (false, _) => format!("not configured · set {}", p.api_key_env()),
+                    (false, _) => "not configured".into(),
                 },
             })
             .collect();
@@ -509,7 +642,16 @@ impl App {
         match key.code {
             KeyCode::Up => picker.selected = (picker.selected + n - 1) % n,
             KeyCode::Down => picker.selected = (picker.selected + 1) % n,
-            KeyCode::Esc => self.picker = None,
+            KeyCode::Esc => {
+                if let Some(Picker {
+                    kind: PickerKind::SetupModel(_),
+                    ..
+                }) = self.picker.take()
+                {
+                    self.view
+                        .notice("Model selection cancelled — the provider stays configured.");
+                }
+            }
             // Delete keeps the picker open; the controller refreshes it.
             KeyCode::Char('d') if picker.kind == PickerKind::Session => {
                 let id = picker.items.get(picker.selected)?.id.clone();
@@ -519,7 +661,42 @@ impl App {
                 let picker = self.picker.take()?;
                 let id = picker.items.get(picker.selected)?.id.clone();
                 return match picker.kind {
-                    PickerKind::Provider => self.use_provider(ProviderName::parse(&id)?),
+                    PickerKind::Provider => {
+                        let provider = ProviderName::parse(&id)?;
+                        if provider.configured() {
+                            self.open_setup_models(provider);
+                        } else {
+                            self.start_key_entry(provider);
+                        }
+                        None
+                    }
+                    PickerKind::SetupModel(provider) => Some(Action::Activate(provider, id)),
+                    PickerKind::ProviderMenu(provider) => match id.as_str() {
+                        "use" => {
+                            let model = if provider == self.provider {
+                                self.model.clone()
+                            } else {
+                                provider.default_model().into()
+                            };
+                            Some(Action::Activate(provider, model))
+                        }
+                        "key" => {
+                            self.start_key_entry(provider);
+                            None
+                        }
+                        "model" => {
+                            self.open_setup_models(provider);
+                            None
+                        }
+                        "remove" => {
+                            self.open_confirm_remove(provider);
+                            None
+                        }
+                        _ => None,
+                    },
+                    PickerKind::ConfirmRemove(provider) => {
+                        (id == "remove").then_some(Action::RemoveCredential(provider))
+                    }
                     PickerKind::Model => Some(Action::UseModel(id)),
                     PickerKind::Session => Some(Action::SwitchSession(id)),
                     PickerKind::Effort => {
@@ -611,6 +788,80 @@ mod tests {
             Some(ViewEntry::Notice(t)) => t,
             other => panic!("expected notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn key_entry_rejects_empty_masks_paste_and_cancels() {
+        let mut a = app();
+        a.start_key_entry(ProviderName::Glm);
+        assert_eq!(a.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(
+            a.key_entry.as_ref().unwrap().error.as_deref(),
+            Some("the API key cannot be empty")
+        );
+        a.on_paste(" ab\n");
+        type_text(&mut a, "cd");
+        a.on_key(key(KeyCode::Backspace));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::SaveKey(ProviderName::Glm, "abc".into()))
+        );
+        assert!(a.key_entry.is_none());
+        assert!(a.input.is_empty(), "typed key never reached the composer");
+
+        a.start_key_entry(ProviderName::Glm);
+        a.on_key(key(KeyCode::Esc));
+        assert!(a.key_entry.is_none());
+        assert!(
+            matches!(a.view.entries.last(), Some(ViewEntry::Notice(n)) if n == "Provider setup cancelled.")
+        );
+    }
+
+    #[test]
+    fn setup_model_picker_activates_and_menus_route() {
+        let mut a = app();
+        a.open_setup_models(ProviderName::Glm);
+        let first = ProviderName::Glm.definition().models[0].id;
+        a.picker.as_mut().unwrap().selected = 0;
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Activate(ProviderName::Glm, first.into()))
+        );
+
+        a.open_setup_models(ProviderName::Glm);
+        a.on_key(key(KeyCode::Esc));
+        assert!(
+            matches!(a.view.entries.last(), Some(ViewEntry::Notice(n)) if n.starts_with("Model selection cancelled"))
+        );
+
+        a.open_provider_menu(ProviderName::OpenAI);
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Activate(ProviderName::OpenAI, "gpt-4o-mini".into())),
+            "use keeps the active model"
+        );
+        a.open_provider_menu(ProviderName::Glm);
+        a.on_key(key(KeyCode::Down));
+        assert_eq!(a.on_key(key(KeyCode::Enter)), None);
+        assert!(a.key_entry.is_some(), "change key opens entry");
+        a.key_entry = None;
+
+        assert_eq!(a.execute_command("/provider remove glm"), Some(None));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            None,
+            "default answer keeps it"
+        );
+        a.execute_command("/provider remove glm");
+        a.on_key(key(KeyCode::Down));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::RemoveCredential(ProviderName::Glm))
+        );
+        a.execute_command("/provider remove");
+        assert!(
+            matches!(a.view.entries.last(), Some(ViewEntry::Notice(n)) if n.starts_with("usage"))
+        );
     }
 
     #[test]

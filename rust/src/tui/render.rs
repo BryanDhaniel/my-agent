@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 use regex::Regex;
 use unicode_width::UnicodeWidthChar;
 
-use super::app::{App, PendingPermission, Picker, effort_glyph};
+use super::app::{App, KeyEntry, PendingPermission, Picker, effort_glyph};
 use super::commands::suggest;
 use super::theme::{self, INDENT, paper_width, wrap_paper};
 use super::view::{Role, ToolStatus, ToolView, ViewEntry};
@@ -396,6 +396,37 @@ fn thinking_line(since: Instant) -> L {
     ])
 }
 
+/// Masked: only the length of the key is ever drawn.
+fn key_entry_lines(entry: &KeyEntry) -> Vec<L> {
+    let name = entry.provider.definition().name;
+    let mut lines = vec![
+        Line::from(vec![
+            pad(INDENT),
+            Span::styled(format!("Enter API key — {name}"), theme::strong()),
+        ]),
+        Line::default(),
+        Line::from(vec![
+            pad(INDENT),
+            Span::styled(format!("{} ", theme::PROMPT), theme::accent()),
+            Span::raw("•".repeat(entry.value.chars().count())),
+        ]),
+    ];
+    if let Some(error) = &entry.error {
+        lines.push(Line::from(vec![
+            pad(INDENT),
+            Span::styled(error.clone(), theme::error()),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        pad(INDENT),
+        Span::styled(
+            " enter save · esc cancel · stored in ~/.my-agent/credentials.json",
+            theme::faint(),
+        ),
+    ]));
+    lines
+}
+
 fn picker_lines(picker: &Picker) -> Vec<L> {
     let label_width = picker
         .items
@@ -661,7 +692,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Span::styled(format!("{} {error}", theme::TOOL_FAILED), theme::error()),
         ]));
     }
-    if let Some(picker) = &app.picker {
+    if let Some(entry) = &app.key_entry {
+        bottom.extend(key_entry_lines(entry));
+    } else if let Some(picker) = &app.picker {
         bottom.extend(picker_lines(picker));
     } else if let Some(pending) = app.pending.front() {
         bottom.extend(permission_lines(pending, width));
@@ -719,12 +752,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderName;
 
     fn text(lines: &[L]) -> Vec<String> {
         lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn key_entry_draws_only_the_length_of_the_key() {
+        let entry = KeyEntry {
+            provider: ProviderName::Glm,
+            value: "sk-secret".into(),
+            error: Some("bad".into()),
+        };
+        let out = text(&key_entry_lines(&entry)).join("\n");
+        assert!(
+            out.contains("•••••••••") && !out.contains("secret"),
+            "{out}"
+        );
+        assert!(out.contains("Enter API key — ") && out.contains("bad"));
     }
 
     #[test]

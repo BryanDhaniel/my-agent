@@ -9,6 +9,7 @@ mod view;
 
 use std::sync::Arc;
 
+use crate::credentials::{Credentials, SelectionStore};
 use crate::session::{self, Session, SessionLog, SessionStore};
 use std::time::{Duration, Instant};
 
@@ -114,14 +115,19 @@ impl Controller {
                 }
                 self.open_sessions();
             }
-            Action::UseProvider(provider) => {
-                self.switch(provider, provider.default_model().to_string());
+            Action::Activate(provider, model) => {
+                self.switch(provider, model);
                 self.app.view.notice(format!(
                     "✓ Active: {} / {}",
                     provider.definition().name,
                     self.app.model
                 ));
             }
+            Action::SaveKey(provider, key) => match Credentials::default().set(provider, &key) {
+                Ok(()) => self.app.open_setup_models(provider),
+                Err(e) => self.app.view.notice(format!("✗ {e}")),
+            },
+            Action::RemoveCredential(provider) => self.remove_credential(provider),
             Action::UseModel(model) => {
                 self.switch(self.app.provider, model);
                 self.app.view.notice(format!("✓ Model: {}", self.app.model));
@@ -129,18 +135,51 @@ impl Controller {
         }
     }
 
-    /// Point later turns at another provider/model. The key comes from the
-    /// environment, which `use_provider` already checked.
+    /// Point later turns at another provider/model and remember the choice.
     fn switch(&mut self, provider: ProviderName, model: String) {
+        SelectionStore::default().save(provider, &model);
         let config = AgentConfig {
             provider,
             model: model.clone(),
-            api_key: std::env::var(provider.api_key_env()).unwrap_or_default(),
+            api_key: Credentials::default()
+                .resolve(provider)
+                .map(|(key, _)| key)
+                .unwrap_or_default(),
             security_mode: self.runtime.security.mode(),
         };
         self.runtime.provider = Arc::from(create_provider(&config));
         self.app.provider = provider;
         self.app.model = model;
+    }
+
+    /// Delete the stored key; if that leaves the active provider without
+    /// one, move to another configured provider rather than keep running on
+    /// a credential that no longer exists.
+    fn remove_credential(&mut self, provider: ProviderName) {
+        if let Err(e) = Credentials::default().delete(provider) {
+            self.app.view.notice(format!("✗ {e}"));
+            return;
+        }
+        if provider.configured() {
+            self.app.view.notice(format!(
+                "credential removed — {} still provides a key",
+                provider.api_key_env()
+            ));
+            return;
+        }
+        self.app.view.notice("credential removed");
+        if provider != self.app.provider {
+            return;
+        }
+        match ProviderName::ALL.into_iter().find(|p| p.configured()) {
+            Some(fallback) => {
+                self.perform(Action::Activate(fallback, fallback.default_model().into()))
+            }
+            None => self
+                .app
+                .view
+                .notice("no provider is configured — run /provider to add an API key"),
+        }
     }
 
     fn store(&self) -> SessionStore {
@@ -280,6 +319,12 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
     };
     if let Some(session) = resumed {
         ctl.resume(session, "resumed");
+    }
+    if cfg.api_key.is_empty() {
+        ctl.app.view.notice(format!(
+            "{} is not configured — run /provider to add an API key",
+            cfg.provider.definition().name
+        ));
     }
 
     let mut terminal = ratatui::init();

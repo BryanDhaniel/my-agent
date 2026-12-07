@@ -107,6 +107,7 @@ impl ChatViewState {
                 }
             }
             AgentEvent::Error(error) => self.error = Some(error.clone()),
+            AgentEvent::Notice(text) => self.notice(text.clone()),
             _ => {}
         }
     }

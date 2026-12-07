@@ -9,12 +9,17 @@ use serde_json::Value;
 
 use crate::agent::registry::{ToolContext, ToolRegistry};
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest, truncate_chars};
+use crate::context::{ContextManager, MemoryContext};
+use crate::memory::{MemoryManager, StoreResult, extract_candidates};
 use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
 use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
 use crate::security::SecurityManager;
+use std::sync::Mutex;
 
 pub const MAX_TURNS: usize = 25;
 const MAX_TOOL_RESULT_CHARS: usize = 8_000;
+/// How many memories a single run may bring into context.
+const MEMORY_TOP_K: usize = 8;
 
 // Fields the REPL does not print are read through Debug by --debug.
 #[allow(dead_code)]
@@ -50,6 +55,8 @@ pub enum AgentEvent {
         output: String,
     },
     Error(String),
+    /// Memory/context bookkeeping, for display only.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +80,10 @@ pub struct Runtime {
     pub gate: Arc<dyn PermissionGate>,
     /// Checked before the gate; a policy denial cannot be approved away.
     pub security: Arc<SecurityManager>,
+    /// Decides what each request carries; shared across runs.
+    pub context: Arc<Mutex<ContextManager>>,
+    /// Durable project knowledge; outlives conversations.
+    pub memory: Arc<Mutex<MemoryManager>>,
     pub cwd: PathBuf,
     pub max_turns: usize,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -93,13 +104,25 @@ impl Runtime {
             error: Some(error),
         };
 
+        let start = history
+            .iter()
+            .rposition(|m| matches!(m, ChatMessage::User { .. }))
+            .unwrap_or(history.len());
+        let task = history
+            .get(start)
+            .map_or("", ChatMessage::content)
+            .to_string();
+        self.prepare_context(&task, on_event);
+
         for turn in 0..self.max_turns {
             on_event(AgentEvent::LlmRequested { turn });
             let options = StreamOptions {
                 tools: self.registry.specs(),
                 reasoning_effort: self.reasoning_effort,
             };
-            let mut stream = self.provider.stream(history.clone(), options);
+            // The ContextManager decides what the model sees.
+            let request = self.context.lock().unwrap().build(history);
+            let mut stream = self.provider.stream(request, options);
 
             let mut done = None;
             while let Some(event) = stream.next().await {
@@ -130,6 +153,7 @@ impl Runtime {
             history.push(ChatMessage::Assistant(message));
 
             if calls.is_empty() {
+                self.finish_run(history, start, on_event);
                 return RunOutcome {
                     status: RunStatus::Completed,
                     turns: turn + 1,
@@ -148,6 +172,69 @@ impl Runtime {
         let error = format!("Agent Loop hit the {}-Turn limit", self.max_turns);
         on_event(AgentEvent::Error(error.clone()));
         fail(self.max_turns, error)
+    }
+
+    /// The request is the active task; relevant memories ride along with it.
+    fn prepare_context(&self, task: &str, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let recalled: Vec<MemoryContext> = self
+            .memory
+            .lock()
+            .unwrap()
+            .retrieve(task, MEMORY_TOP_K)
+            .into_iter()
+            .map(|m| MemoryContext {
+                content: m.content.clone(),
+                category: m.category.as_str(),
+            })
+            .collect();
+        let count = recalled.len();
+        self.context.lock().unwrap().set_run_context(task, recalled);
+        if count > 0 {
+            on_event(AgentEvent::Notice(format!(
+                "memory · recalled {}",
+                plural(count, "memory", "memories")
+            )));
+        }
+    }
+
+    /// After a completed run: compact once the conversation outgrows its
+    /// budget, then keep whatever the run said that is worth remembering.
+    fn finish_run(
+        &self,
+        history: &[ChatMessage],
+        start: usize,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) {
+        let compacted = {
+            let mut context = self.context.lock().unwrap();
+            if context.needs_compaction(history) {
+                context.compact(history)
+            } else {
+                None
+            }
+        };
+        if let Some(covered) = compacted {
+            on_event(AgentEvent::Notice(format!(
+                "context compacted · {} summarized",
+                plural(covered, "message", "messages")
+            )));
+        }
+
+        let mut stored = 0;
+        let mut memory = self.memory.lock().unwrap();
+        for candidate in extract_candidates(&history[start.min(history.len())..]) {
+            match memory.store(candidate, "session") {
+                Ok(StoreResult::Created | StoreResult::Updated) => stored += 1,
+                Ok(StoreResult::Rejected(_)) => {}
+                Err(e) => on_event(AgentEvent::Error(format!("could not save memory: {e}"))),
+            }
+        }
+        if stored > 0 {
+            on_event(AgentEvent::Notice(format!(
+                "memory · saved {}",
+                plural(stored, "memory", "memories")
+            )));
+        }
     }
 
     /// Run one Tool Call through validation, the gate and execution; always
@@ -246,6 +333,10 @@ impl Runtime {
             PermissionDecision::Denied { reason } => Err(Denial::Denied(reason)),
         }
     }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 enum Denial {
@@ -356,6 +447,8 @@ mod tests {
                 Path::new(cwd),
                 SecurityMode::Workspace,
             ))),
+            context: Arc::new(Mutex::new(ContextManager::default())),
+            memory: Arc::new(Mutex::new(MemoryManager::load(cwd))),
             cwd: cwd.into(),
             max_turns,
             reasoning_effort: None,
@@ -395,8 +488,57 @@ mod tests {
             content.starts_with("hello"),
             "read_file is not mutating so the deny gate never ran"
         );
-        // Second request carried the tool result.
-        assert_eq!(provider.seen.lock().unwrap()[1].len(), 3);
+        // Second request: active task, then the turn with its tool result.
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[1].len(), 4);
+        assert_eq!(seen[1][0].content(), "## Active task\ngo");
+    }
+
+    #[tokio::test]
+    async fn remembers_across_runs_and_recalls_for_a_related_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![text("noted"), text("fridays")]);
+        let runtime = Runtime {
+            provider: provider.clone(),
+            registry: Arc::new(default_registry()),
+            gate: Arc::new(DenyAllGate),
+            security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+                dir.path(),
+                SecurityMode::Workspace,
+            ))),
+            context: Default::default(),
+            memory: Arc::new(Mutex::new(MemoryManager::load(dir.path()))),
+            cwd: dir.path().into(),
+            max_turns: MAX_TURNS,
+            reasoning_effort: None,
+        };
+        let mut history = vec![ChatMessage::user("Remember that deploys happen on Fridays")];
+        let mut events = Vec::new();
+        runtime
+            .run(&mut history, &mut |e| events.push(format!("{e:?}")))
+            .await;
+        assert!(
+            events.contains(&r#"Notice("memory · saved 1 memory")"#.to_string()),
+            "{events:?}"
+        );
+
+        // A fresh manager sees it on disk, as the next app start would.
+        *runtime.memory.lock().unwrap() = MemoryManager::load(dir.path());
+        history.push(ChatMessage::user("when do deploys happen"));
+        events.clear();
+        runtime
+            .run(&mut history, &mut |e| events.push(format!("{e:?}")))
+            .await;
+        assert!(
+            events.contains(&r#"Notice("memory · recalled 1 memory")"#.to_string()),
+            "{events:?}"
+        );
+        let seen = provider.seen.lock().unwrap();
+        let request: Vec<&str> = seen[1].iter().map(ChatMessage::content).collect();
+        assert_eq!(
+            request[1],
+            "- (fact) Remember that deploys happen on Fridays"
+        );
     }
 
     #[tokio::test]

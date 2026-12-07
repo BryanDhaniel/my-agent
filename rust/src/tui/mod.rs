@@ -9,6 +9,7 @@ mod view;
 
 use std::sync::Arc;
 
+use crate::memory::MemoryManager;
 use crate::security::{SecurityManager, SecurityPolicy};
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,7 @@ impl Controller {
             }
             Action::NewConversation => {
                 self.history = crate::initial_history(&self.runtime.cwd);
+                self.runtime.context.lock().unwrap().reset();
                 self.app.view = Default::default();
                 self.app.scroll = 0;
                 self.app.view.notice("started a new conversation");
@@ -176,6 +178,8 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
                 &cwd,
                 cfg.security_mode,
             ))),
+            context: Default::default(),
+            memory: Arc::new(std::sync::Mutex::new(MemoryManager::load(&cwd))),
             cwd: cwd.clone(),
             max_turns: MAX_TURNS,
             reasoning_effort: None,

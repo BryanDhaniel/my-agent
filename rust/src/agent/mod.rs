@@ -57,6 +57,15 @@ impl ChatMessage {
             content: content.into(),
         }
     }
+    /// The text of any message; for an assistant message, its prose.
+    pub fn content(&self) -> &str {
+        match self {
+            Self::System { content } | Self::User { content } | Self::Tool { content, .. } => {
+                content
+            }
+            Self::Assistant(message) => &message.content,
+        }
+    }
 }
 
 /// Cut `text` to at most `limit` characters (never splitting a UTF-8 char).

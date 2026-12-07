@@ -3,6 +3,7 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
+use crate::memory::MemoryManager;
 use crate::security::{SecurityManager, SecurityPolicy};
 
 use async_trait::async_trait;
@@ -62,6 +63,7 @@ fn print_event(event: AgentEvent) {
             args_json,
             ..
         } => eprintln!("⏺ {tool_name} {args_json}"),
+        AgentEvent::Notice(text) => eprintln!("  · {text}"),
         AgentEvent::ToolResult { output, .. } => {
             let mut lines = output.lines();
             let first = lines.next().unwrap_or("");
@@ -96,6 +98,8 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
             &cwd,
             cfg.security_mode,
         ))),
+        context: Default::default(),
+        memory: Arc::new(std::sync::Mutex::new(MemoryManager::load(&cwd))),
         cwd: cwd.clone(),
         max_turns: MAX_TURNS,
         reasoning_effort: None,

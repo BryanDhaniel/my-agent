@@ -2,6 +2,8 @@
 
 mod agent;
 mod config;
+mod context;
+mod memory;
 mod permissions;
 mod providers;
 mod repl;

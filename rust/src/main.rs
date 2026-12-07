@@ -6,6 +6,7 @@ mod context;
 mod credentials;
 mod mcp;
 mod memory;
+mod observability;
 mod permissions;
 mod providers;
 mod repl;

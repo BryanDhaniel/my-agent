@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::agent::registry::{ToolContext, ToolRegistry};
 use crate::agent::tools::default_registry;
@@ -14,6 +14,7 @@ use crate::config::AgentConfig;
 use crate::context::Summary;
 use crate::context::{ContextManager, MemoryContext};
 use crate::memory::{MemoryManager, StoreResult, extract_candidates};
+use crate::observability::{Observability, metric};
 use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
 use crate::providers::create_provider;
 use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
@@ -106,6 +107,10 @@ pub struct Runtime {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// False for sub-agents: they write neither the session nor memory.
     pub persist: bool,
+    /// Shared by a run and its sub-agents.
+    pub obs: Arc<Observability>,
+    /// This agent's place in the execution tree, for the log.
+    pub execution: String,
 }
 
 impl Runtime {
@@ -136,6 +141,8 @@ impl Runtime {
             max_turns: MAX_TURNS,
             reasoning_effort: None,
             persist: true,
+            obs: Arc::default(),
+            execution: "main".into(),
         }
     }
 
@@ -167,6 +174,45 @@ impl Runtime {
     /// appended to `history` as they happen. Cancel by dropping the future;
     /// the caller then owns restoring `history` to a consistent state.
     pub async fn run(
+        &self,
+        history: &mut Vec<ChatMessage>,
+        sink: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> RunOutcome {
+        let started = std::time::Instant::now();
+        if self.persist {
+            self.obs.count(metric::RUNS, 1);
+        }
+        self.obs.emit(
+            "run.started",
+            &self.execution,
+            json!({ "provider": self.provider.name(), "model": self.provider.model() }),
+        );
+        let mut observed = |event: AgentEvent| {
+            self.obs.observe(&self.execution, &event);
+            sink(event)
+        };
+        let outcome = self.run_loop(history, &mut observed).await;
+        let failed = outcome.status == RunStatus::Failed;
+        if failed && self.persist {
+            self.obs.count(metric::RUNS_FAILED, 1);
+        }
+        self.obs.emit(
+            if failed {
+                "run.failed"
+            } else {
+                "run.completed"
+            },
+            &self.execution,
+            json!({
+                "turns": outcome.turns,
+                "durationMs": started.elapsed().as_millis() as u64,
+                "error": outcome.error,
+            }),
+        );
+        outcome
+    }
+
+    async fn run_loop(
         &self,
         history: &mut Vec<ChatMessage>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
@@ -588,6 +634,8 @@ mod tests {
             max_turns,
             reasoning_effort: None,
             persist: true,
+            obs: Arc::default(),
+            execution: "main".into(),
         };
         let mut history = vec![ChatMessage::user(prompt)];
         let mut events = Vec::new();
@@ -826,6 +874,8 @@ mod tests {
             max_turns: MAX_TURNS,
             reasoning_effort: None,
             persist: true,
+            obs: Arc::default(),
+            execution: "main".into(),
         };
         let mut history = vec![ChatMessage::user("Remember that deploys happen on Fridays")];
         let mut events = Vec::new();

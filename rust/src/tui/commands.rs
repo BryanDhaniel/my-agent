@@ -33,6 +33,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "set reasoning effort (low, medium, high, xhigh, max)",
     },
     SlashCommand {
+        name: "stats",
+        description: "show usage and activity for this session",
+    },
+    SlashCommand {
         name: "skills",
         description: "list available skills",
     },

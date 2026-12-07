@@ -28,6 +28,7 @@ use crate::agent::registry::{Tool, ToolContext, ToolRegistry, parse_input};
 use crate::config::{AgentConfig, ProviderName};
 use crate::context::ContextManager;
 use crate::credentials::Credentials;
+use crate::observability::metric;
 use crate::providers::create_provider;
 use crate::runtime::{AgentEvent, RunStatus, Runtime};
 
@@ -625,7 +626,10 @@ impl Runtime {
                 .unwrap_or(DEFAULT_MAX_TURNS),
             reasoning_effort: self.reasoning_effort,
             persist: false,
+            obs: self.obs.clone(),
+            execution: format!("{}/subagent:{role_name}", self.execution),
         };
+        self.obs.count(metric::SUBAGENTS, 1);
         notify(format!(
             "agent · {role_name} started ({} / {model})",
             provider.as_str()
@@ -707,6 +711,9 @@ impl Runtime {
                         .push(outcome.error.unwrap_or_else(|| "sub-agent failed".into())),
                 }
             }
+        }
+        if !result.completed {
+            self.obs.count(metric::SUBAGENTS_FAILED, 1);
         }
         notify(format!(
             "agent · {role_name} {}",

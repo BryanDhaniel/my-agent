@@ -27,6 +27,7 @@ pub enum Action {
     UseModel(String),
     NewConversation,
     OpenSessions,
+    ShowStats,
     SwitchSession(String),
     DeleteSession(String),
 }
@@ -371,6 +372,7 @@ impl App {
             }
             "/new" if exact => Some(Action::NewConversation),
             "/session" if exact => Some(Action::OpenSessions),
+            "/stats" if exact => Some(Action::ShowStats),
             "/skills" if exact => {
                 self.show_skills();
                 None

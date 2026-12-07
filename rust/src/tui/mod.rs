@@ -10,6 +10,7 @@ mod view;
 use std::sync::Arc;
 
 use crate::credentials::{Credentials, SelectionStore};
+use crate::observability::Observability;
 use crate::session::{self, Session, SessionLog, SessionStore};
 use commands::SlashCommand;
 use std::time::{Duration, Instant};
@@ -92,6 +93,16 @@ impl Controller {
                 self.app.view.notice(format!("started new session {id}"));
             }
             Action::OpenSessions => self.open_sessions(),
+            Action::ShowStats => {
+                let rows = self
+                    .runtime
+                    .obs
+                    .summary()
+                    .into_iter()
+                    .map(|(label, detail)| view::PanelRow { label, detail })
+                    .collect();
+                self.app.view.panel("Stats", rows);
+            }
             Action::SwitchSession(id) => match self.store().load(&id) {
                 Some(session) => {
                     self.app.picker = None;
@@ -318,6 +329,7 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
         tx,
         quit: false,
     };
+    ctl.runtime.obs = Arc::new(Observability::to_log_dir(flags.debug));
     for line in ctl.runtime.attach_mcp().await {
         ctl.app.view.notice(line);
     }

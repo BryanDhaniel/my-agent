@@ -97,6 +97,7 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
     let id = log.id().to_string();
     let (messages, summary) = resumed.map_or((Vec::new(), None), |s| (s.messages, s.summary));
     let mut runtime = Runtime::new(&cfg, gate, cwd.clone(), log, summary);
+    runtime.obs = Arc::new(crate::observability::Observability::to_log_dir(debug));
     for line in runtime.attach_mcp().await {
         eprintln!("{line}");
     }

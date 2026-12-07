@@ -1,0 +1,466 @@
+//! The Agent Loop: ask the model, run the Tool Calls it requests, feed the
+//! results back, until it answers without calling a tool.
+
+use std::path::PathBuf;
+
+use futures::StreamExt;
+use serde_json::Value;
+
+use crate::agent::registry::{ToolContext, ToolRegistry};
+use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest, truncate_chars};
+use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
+use crate::providers::{Provider, StreamEvent, StreamOptions, TokenUsage};
+
+pub const MAX_TURNS: usize = 25;
+const MAX_TOOL_RESULT_CHARS: usize = 8_000;
+
+// Fields the REPL does not print are read through Debug by --debug.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum AgentEvent {
+    LlmRequested {
+        turn: usize,
+    },
+    TextDelta(String),
+    LlmCompleted {
+        turn: usize,
+        usage: Option<TokenUsage>,
+    },
+    AssistantMessage(AssistantMessage),
+    ToolStart {
+        call_id: String,
+        tool_name: String,
+        args_json: String,
+    },
+    ToolDenied {
+        call_id: String,
+        tool_name: String,
+        reason: String,
+    },
+    ToolFailed {
+        call_id: String,
+        tool_name: String,
+        error: String,
+    },
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        output: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RunStatus {
+    Completed,
+    Failed,
+}
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    pub status: RunStatus,
+    pub turns: usize,
+    pub error: Option<String>,
+}
+
+pub struct Runtime<'a> {
+    pub provider: &'a dyn Provider,
+    pub registry: &'a ToolRegistry,
+    pub gate: &'a dyn PermissionGate,
+    pub cwd: PathBuf,
+    pub max_turns: usize,
+}
+
+impl Runtime<'_> {
+    /// Run until the model stops calling tools. Messages it produces are
+    /// appended to `history` as they happen. Cancel by dropping the future;
+    /// the caller then owns restoring `history` to a consistent state.
+    pub async fn run(
+        &self,
+        history: &mut Vec<ChatMessage>,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> RunOutcome {
+        let fail = |turns, error: String| RunOutcome {
+            status: RunStatus::Failed,
+            turns,
+            error: Some(error),
+        };
+
+        for turn in 0..self.max_turns {
+            on_event(AgentEvent::LlmRequested { turn });
+            let options = StreamOptions {
+                tools: self.registry.specs(),
+                reasoning_effort: None,
+            };
+            let mut stream = self.provider.stream(history.clone(), options);
+
+            let mut done = None;
+            while let Some(event) = stream.next().await {
+                match event {
+                    StreamEvent::TextDelta(delta) => {
+                        on_event(AgentEvent::TextDelta(delta));
+                    }
+                    StreamEvent::Done { message, usage } => {
+                        done = Some((message, usage));
+                        break;
+                    }
+                    StreamEvent::Error(error) => {
+                        let error = format!("{error:#}");
+                        on_event(AgentEvent::Error(error.clone()));
+                        return fail(turn, error);
+                    }
+                }
+            }
+            let Some((message, usage)) = done else {
+                let error = "Stream ended without producing an assistant message".to_string();
+                on_event(AgentEvent::Error(error.clone()));
+                return fail(turn, error);
+            };
+
+            on_event(AgentEvent::LlmCompleted { turn, usage });
+            on_event(AgentEvent::AssistantMessage(message.clone()));
+            let calls = message.tool_calls.clone();
+            history.push(ChatMessage::Assistant(message));
+
+            if calls.is_empty() {
+                return RunOutcome {
+                    status: RunStatus::Completed,
+                    turns: turn + 1,
+                    error: None,
+                };
+            }
+            for call in &calls {
+                let content = self.execute_call(call, on_event).await;
+                history.push(ChatMessage::Tool {
+                    tool_call_id: call.id.clone(),
+                    content,
+                });
+            }
+        }
+
+        let error = format!("Agent Loop hit the {}-Turn limit", self.max_turns);
+        on_event(AgentEvent::Error(error.clone()));
+        fail(self.max_turns, error)
+    }
+
+    /// Run one Tool Call through validation, the gate and execution; always
+    /// returns the Tool Result text the model will see.
+    async fn execute_call(
+        &self,
+        call: &ToolCallRequest,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> String {
+        let (id, name) = (call.id.clone(), call.name.clone());
+        on_event(AgentEvent::ToolStart {
+            call_id: id.clone(),
+            tool_name: name.clone(),
+            args_json: call.arguments.clone(),
+        });
+
+        let output = match self.authorize(call).await {
+            Err(Denial::Invalid(error)) => {
+                on_event(AgentEvent::ToolFailed {
+                    call_id: id.clone(),
+                    tool_name: name.clone(),
+                    error: error.clone(),
+                });
+                error
+            }
+            Err(Denial::Denied(reason)) => {
+                let output = format!("Error: permission denied — {reason}");
+                on_event(AgentEvent::ToolDenied {
+                    call_id: id.clone(),
+                    tool_name: name.clone(),
+                    reason,
+                });
+                output
+            }
+            Ok(()) => {
+                let ctx = ToolContext {
+                    cwd: self.cwd.clone(),
+                };
+                let output = self
+                    .registry
+                    .invoke(&call.name, &call.arguments, &ctx)
+                    .await;
+                match truncate_chars(&output, MAX_TOOL_RESULT_CHARS) {
+                    Some(cut) => {
+                        format!("{cut}\n[output truncated at {MAX_TOOL_RESULT_CHARS} chars]")
+                    }
+                    None => output,
+                }
+            }
+        };
+        on_event(AgentEvent::ToolResult {
+            call_id: id,
+            tool_name: name,
+            output: output.clone(),
+        });
+        output
+    }
+
+    async fn authorize(&self, call: &ToolCallRequest) -> Result<(), Denial> {
+        let Some(tool) = self.registry.get(&call.name) else {
+            return Err(Denial::Invalid(format!(
+                "Error: unknown tool \"{}\"",
+                call.name
+            )));
+        };
+        let args = self
+            .registry
+            .parse(&call.name, &call.arguments)
+            .map_err(|e| Denial::Invalid(format!("Error: {e}")))?;
+        if !tool.mutating() {
+            return Ok(());
+        }
+        let request = PermissionRequest {
+            tool_name: call.name.clone(),
+            summary: describe_call(&call.name, &args),
+            rule_key: tool.rule_key(&args),
+        };
+        match self.gate.check(&request).await {
+            PermissionDecision::Allowed => Ok(()),
+            PermissionDecision::Denied { reason } => Err(Denial::Denied(reason)),
+        }
+    }
+}
+
+enum Denial {
+    Invalid(String),
+    Denied(String),
+}
+
+pub fn describe_call(tool_name: &str, args: &Value) -> String {
+    let str_arg = |key: &str| args[key].as_str();
+    match (tool_name, str_arg("path"), str_arg("command")) {
+        ("write_file", Some(path), _) => {
+            format!(
+                "write_file {path} ({} bytes)",
+                str_arg("content").map_or(0, str::len)
+            )
+        }
+        ("edit_file", Some(path), _) => format!("edit {path}"),
+        ("run_bash", _, Some(command)) => format!("run `{command}`"),
+        _ => format!("{tool_name} {args}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tools::default_registry;
+    use crate::permissions::{AutoApproveGate, DenyAllGate};
+    use futures::stream::{self, BoxStream};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// Replays one scripted assistant message per call and records requests.
+    struct Scripted {
+        replies: Mutex<Vec<AssistantMessage>>,
+        seen: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl Scripted {
+        fn new(mut replies: Vec<AssistantMessage>) -> Self {
+            replies.reverse();
+            Self {
+                replies: Mutex::new(replies),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Provider for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn stream(
+            &self,
+            messages: Vec<ChatMessage>,
+            _: StreamOptions,
+        ) -> BoxStream<'static, StreamEvent> {
+            self.seen.lock().unwrap().push(messages);
+            let events = match self.replies.lock().unwrap().pop() {
+                Some(message) => vec![
+                    StreamEvent::TextDelta(message.content.clone()),
+                    StreamEvent::Done {
+                        message,
+                        usage: None,
+                    },
+                ],
+                None => vec![StreamEvent::Error(anyhow::anyhow!("no more replies"))],
+            };
+            stream::iter(events).boxed()
+        }
+    }
+
+    fn tool_call(id: &str, name: &str, args: Value) -> AssistantMessage {
+        AssistantMessage {
+            content: String::new(),
+            tool_calls: vec![ToolCallRequest {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.to_string(),
+                thought_signature: None,
+            }],
+        }
+    }
+
+    fn text(s: &str) -> AssistantMessage {
+        AssistantMessage {
+            content: s.into(),
+            tool_calls: vec![],
+        }
+    }
+
+    async fn run(
+        provider: &Scripted,
+        gate: &dyn PermissionGate,
+        cwd: &std::path::Path,
+        max_turns: usize,
+    ) -> (RunOutcome, Vec<ChatMessage>, Vec<String>) {
+        let registry = default_registry();
+        let runtime = Runtime {
+            provider,
+            registry: &registry,
+            gate,
+            cwd: cwd.into(),
+            max_turns,
+        };
+        let mut history = vec![ChatMessage::user("go")];
+        let mut events = Vec::new();
+        let outcome = runtime
+            .run(&mut history, &mut |e| events.push(format!("{e:?}")))
+            .await;
+        (outcome, history, events)
+    }
+
+    #[tokio::test]
+    async fn runs_tools_then_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "read_file", json!({"path": "a.txt"})),
+            text("done"),
+        ]);
+
+        let (outcome, history, _) = run(&provider, &DenyAllGate, dir.path(), MAX_TURNS).await;
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(history.len(), 4);
+        let ChatMessage::Tool { content, .. } = &history[2] else {
+            panic!("expected tool result")
+        };
+        assert!(
+            content.starts_with("hello"),
+            "read_file is not mutating so the deny gate never ran"
+        );
+        // Second request carried the tool result.
+        assert_eq!(provider.seen.lock().unwrap()[1].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn denied_mutating_call_reports_back_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "write_file", json!({"path": "x.txt", "content": "x"})),
+            text("ok"),
+        ]);
+
+        let (outcome, history, events) = run(&provider, &DenyAllGate, dir.path(), MAX_TURNS).await;
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(!dir.path().join("x.txt").exists());
+        let ChatMessage::Tool { content, .. } = &history[2] else {
+            panic!()
+        };
+        assert_eq!(
+            content,
+            "Error: permission denied — permission denied for write_file"
+        );
+        assert!(events.iter().any(|e| e.starts_with("ToolDenied")));
+    }
+
+    #[tokio::test]
+    async fn approved_mutating_call_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "write_file", json!({"path": "x.txt", "content": "x"})),
+            text("ok"),
+        ]);
+        let (outcome, _, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("x.txt")).unwrap(),
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_and_unknown_calls_become_errors_not_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "nope", json!({})),
+            tool_call("c2", "read_file", json!({})),
+            text("ok"),
+        ]);
+        let (outcome, history, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let results: Vec<_> = history
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::Tool { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], "Error: unknown tool \"nope\"");
+        assert!(
+            results[1].starts_with("Error: invalid arguments"),
+            "{}",
+            results[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_at_the_turn_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "glob", json!({"pattern": "*"})),
+            tool_call("c2", "glob", json!({"pattern": "*"})),
+        ]);
+        let (outcome, _, _) = run(&provider, &AutoApproveGate, dir.path(), 2).await;
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("Agent Loop hit the 2-Turn limit")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_errors_fail_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![]);
+        let (outcome, history, _) = run(&provider, &AutoApproveGate, dir.path(), MAX_TURNS).await;
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(outcome.error.as_deref(), Some("no more replies"));
+        assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn describes_calls_for_the_permission_prompt() {
+        assert_eq!(
+            describe_call("write_file", &json!({"path": "a", "content": "abc"})),
+            "write_file a (3 bytes)"
+        );
+        assert_eq!(describe_call("edit_file", &json!({"path": "a"})), "edit a");
+        assert_eq!(
+            describe_call("run_bash", &json!({"command": "ls"})),
+            "run `ls`"
+        );
+        assert_eq!(describe_call("x", &json!({"k": 1})), r#"x {"k":1}"#);
+    }
+}

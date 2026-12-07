@@ -82,6 +82,7 @@ pub struct CliFlags {
 pub const USAGE: &str = "my-agent — a hand-rolled terminal coding agent
 
 Usage: my-agent [flags]
+       my-agent eval [options]   run the evaluation tasks (see my-agent eval --help)
 
 Flags:
   --provider <name>   LLM provider: openai | anthropic | gemini | glm (default: openai)

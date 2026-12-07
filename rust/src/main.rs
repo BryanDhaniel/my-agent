@@ -4,6 +4,7 @@ mod agent;
 mod config;
 mod context;
 mod credentials;
+mod eval;
 mod mcp;
 mod memory;
 mod observability;
@@ -80,7 +81,15 @@ fn top_level_listing(cwd: &Path) -> String {
 }
 
 fn main() -> std::process::ExitCode {
-    let flags = match config::parse_args(std::env::args().skip(1)) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `my-agent eval …` is a sibling entry point with its own flags.
+    if argv.first().is_some_and(|a| a == "eval") {
+        // SAFETY: no other thread exists yet; the tokio runtime starts below.
+        unsafe { config::load_dotenv(Path::new(".")) };
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        return std::process::ExitCode::from(runtime.block_on(eval::run(&argv[1..])));
+    }
+    let flags = match config::parse_args(argv) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");

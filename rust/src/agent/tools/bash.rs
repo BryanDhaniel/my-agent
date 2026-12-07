@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::agent::registry::{Tool, ToolContext, non_empty, parse_input};
 use crate::agent::truncate_chars;
+use crate::security::ResourceLimit;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -30,13 +31,13 @@ fn bash_input(args: &Value) -> Result<BashInput, String> {
     Ok(input)
 }
 
-fn section(label: &str, text: &str) -> Option<String> {
+fn section(label: &str, text: &str, max: usize) -> Option<String> {
     let text = text.trim_end();
     if text.trim().is_empty() {
         return None;
     }
-    Some(match truncate_chars(text, MAX_OUTPUT_CHARS) {
-        Some(cut) => format!("{label}:\n{cut}\n[{label} truncated at {MAX_OUTPUT_CHARS} chars]"),
+    Some(match truncate_chars(text, max) {
+        Some(cut) => format!("{label}:\n{cut}\n[{label} truncated at {max} chars]"),
         None => format!("{label}:\n{text}"),
     })
 }
@@ -86,12 +87,19 @@ impl Tool for RunBash {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> anyhow::Result<String> {
         let input = bash_input(&args).map_err(anyhow::Error::msg)?;
-        let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        let requested = input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        let limit = ctx
+            .security
+            .resource_limit(ResourceLimit::CommandDurationMs);
+        let timeout = Duration::from_millis(limit.map_or(requested, |l| requested.min(l)));
 
         let child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(&input.command)
             .current_dir(&ctx.cwd)
+            // Never the agent's own environment: API keys stay out of reach.
+            .env_clear()
+            .envs(ctx.security.safe_env())
             .env("NO_COLOR", "1")
             // The child must never read the terminal the agent is using.
             .stdin(Stdio::null())
@@ -114,8 +122,20 @@ impl Tool for RunBash {
             .map_or_else(|| "signal".to_string(), |c| c.to_string());
 
         let mut parts = vec![format!("exit code: {code}")];
-        parts.extend(section("stdout", &String::from_utf8_lossy(&output.stdout)));
-        parts.extend(section("stderr", &String::from_utf8_lossy(&output.stderr)));
+        let max = ctx
+            .security
+            .resource_limit(ResourceLimit::OutputBytes)
+            .map_or(MAX_OUTPUT_CHARS, |l| l as usize);
+        parts.extend(section(
+            "stdout",
+            &String::from_utf8_lossy(&output.stdout),
+            max,
+        ));
+        parts.extend(section(
+            "stderr",
+            &String::from_utf8_lossy(&output.stderr),
+            max,
+        ));
         Ok(parts.join("\n"))
     }
 }

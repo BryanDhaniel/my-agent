@@ -11,6 +11,7 @@ use crate::agent::registry::{ToolContext, ToolRegistry};
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest, truncate_chars};
 use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
 use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
+use crate::security::SecurityManager;
 
 pub const MAX_TURNS: usize = 25;
 const MAX_TOOL_RESULT_CHARS: usize = 8_000;
@@ -70,6 +71,8 @@ pub struct Runtime {
     pub provider: Arc<dyn Provider>,
     pub registry: Arc<ToolRegistry>,
     pub gate: Arc<dyn PermissionGate>,
+    /// Checked before the gate; a policy denial cannot be approved away.
+    pub security: Arc<SecurityManager>,
     pub cwd: PathBuf,
     pub max_turns: usize,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -170,6 +173,15 @@ impl Runtime {
                 });
                 error
             }
+            Err(Denial::Blocked(reason)) => {
+                let output = format!("Error: blocked by security policy — {reason}");
+                on_event(AgentEvent::ToolDenied {
+                    call_id: id.clone(),
+                    tool_name: name.clone(),
+                    reason: format!("blocked by security policy: {reason}"),
+                });
+                output
+            }
             Err(Denial::Denied(reason)) => {
                 let output = format!("Error: permission denied — {reason}");
                 on_event(AgentEvent::ToolDenied {
@@ -182,6 +194,7 @@ impl Runtime {
             Ok(()) => {
                 let ctx = ToolContext {
                     cwd: self.cwd.clone(),
+                    security: self.security.clone(),
                 };
                 let output = self
                     .registry
@@ -214,6 +227,12 @@ impl Runtime {
             .registry
             .parse(&call.name, &call.arguments)
             .map_err(|e| Denial::Invalid(format!("Error: {e}")))?;
+        let decision = self
+            .security
+            .check_tool(&call.name, &call.arguments, &self.cwd);
+        if !decision.allowed {
+            return Err(Denial::Blocked(decision.reason));
+        }
         if !tool.mutating() {
             return Ok(());
         }
@@ -231,6 +250,7 @@ impl Runtime {
 
 enum Denial {
     Invalid(String),
+    Blocked(String),
     Denied(String),
 }
 
@@ -254,8 +274,10 @@ mod tests {
     use super::*;
     use crate::agent::tools::default_registry;
     use crate::permissions::{AutoApproveGate, DenyAllGate};
+    use crate::security::{SecurityMode, SecurityPolicy};
     use futures::stream::{self, BoxStream};
     use serde_json::json;
+    use std::path::Path;
     use std::sync::Mutex;
 
     /// Replays one scripted assistant message per call and records requests.
@@ -330,6 +352,10 @@ mod tests {
             provider,
             registry: Arc::new(default_registry()),
             gate,
+            security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+                Path::new(cwd),
+                SecurityMode::Workspace,
+            ))),
             cwd: cwd.into(),
             max_turns,
             reasoning_effort: None,
@@ -371,6 +397,66 @@ mod tests {
         );
         // Second request carried the tool result.
         assert_eq!(provider.seen.lock().unwrap()[1].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn security_policy_wins_over_an_approving_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "run_bash", json!({"command": "echo hi && rm -rf /"})),
+            tool_call(
+                "c2",
+                "write_file",
+                json!({"path": "../escape.txt", "content": "x"}),
+            ),
+            text("ok"),
+        ]);
+
+        let (outcome, history, events) =
+            run(provider, Arc::new(AutoApproveGate), dir.path(), MAX_TURNS).await;
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        for i in [2, 4] {
+            let ChatMessage::Tool { content, .. } = &history[i] else {
+                panic!("expected tool result")
+            };
+            assert!(
+                content.starts_with("Error: blocked by security policy"),
+                "{content}"
+            );
+        }
+        assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("ToolDenied"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_gets_a_filtered_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call("c1", "run_bash", json!({"command": "env"})),
+            text("ok"),
+        ]);
+
+        let (_, history, _) = run(provider, Arc::new(AutoApproveGate), dir.path(), MAX_TURNS).await;
+
+        let ChatMessage::Tool { content, .. } = &history[2] else {
+            panic!("expected tool result")
+        };
+        assert!(content.contains("PATH="), "{content}");
+        assert!(content.contains("NO_COLOR=1"));
+        for line in content.lines().filter(|l| l.contains('=')) {
+            let name = line.split('=').next().unwrap();
+            assert!(
+                !name.ends_with("_API_KEY") && !name.starts_with("OPENAI_"),
+                "{line}"
+            );
+        }
     }
 
     #[tokio::test]

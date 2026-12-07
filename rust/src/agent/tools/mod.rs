@@ -123,6 +123,7 @@ pub fn dir_rule_key(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::registry::ToolContext;
+    use crate::security::{SecurityManager, SecurityMode, SecurityPolicy};
     use serde_json::json;
 
     #[test]
@@ -165,6 +166,10 @@ mod tests {
         std::fs::write(root.join("package.json"), "{}\n").unwrap();
         let ctx = ToolContext {
             cwd: root.to_path_buf(),
+            security: std::sync::Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+                root,
+                SecurityMode::Workspace,
+            ))),
         };
         (dir, ctx)
     }

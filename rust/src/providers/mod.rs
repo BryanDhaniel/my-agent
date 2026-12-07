@@ -140,6 +140,7 @@ mod tests {
                 provider,
                 model: "m".into(),
                 api_key: "k".into(),
+                security_mode: crate::security::SecurityMode::Workspace,
             };
             let p = create_provider(&config);
             assert_eq!(p.name(), name);

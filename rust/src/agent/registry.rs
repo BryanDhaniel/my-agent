@@ -9,10 +9,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::security::SecurityManager;
+
 /// What a Tool needs from the environment when it executes.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
+    /// Resource limits and the filtered environment come from here.
+    pub security: Arc<SecurityManager>,
 }
 
 /// Structural description handed to Providers (they convert to vendor shapes).

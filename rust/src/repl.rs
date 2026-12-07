@@ -3,6 +3,8 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
+use crate::security::{SecurityManager, SecurityPolicy};
+
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 use tokio::sync::Mutex;
@@ -90,6 +92,10 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
         provider: Arc::from(create_provider(&cfg)),
         registry: Arc::new(default_registry()),
         gate,
+        security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+            &cwd,
+            cfg.security_mode,
+        ))),
         cwd: cwd.clone(),
         max_turns: MAX_TURNS,
         reasoning_effort: None,

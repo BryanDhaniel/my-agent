@@ -6,6 +6,7 @@ mod permissions;
 mod providers;
 mod repl;
 mod runtime;
+mod security;
 mod tui;
 
 use std::io::IsTerminal as _;
@@ -81,7 +82,6 @@ fn main() -> std::process::ExitCode {
     for (set, flag) in [
         (flags.session_id.is_some(), "--session"),
         (flags.continue_last, "--continue"),
-        (flags.security_mode.is_some(), "--security-mode"),
     ] {
         if set {
             eprintln!("warning: {flag} is not supported by the Rust port yet; ignoring it");

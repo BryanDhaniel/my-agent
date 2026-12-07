@@ -8,6 +8,8 @@ mod theme;
 mod view;
 
 use std::sync::Arc;
+
+use crate::security::{SecurityManager, SecurityPolicy};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -101,6 +103,7 @@ impl Controller {
             provider,
             model: model.clone(),
             api_key: std::env::var(provider.api_key_env()).unwrap_or_default(),
+            security_mode: self.runtime.security.mode(),
         };
         self.runtime.provider = Arc::from(create_provider(&config));
         self.app.provider = provider;
@@ -169,6 +172,10 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
             provider: Arc::from(create_provider(&cfg)),
             registry: Arc::new(default_registry()),
             gate: gate.clone(),
+            security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+                &cwd,
+                cfg.security_mode,
+            ))),
             cwd: cwd.clone(),
             max_turns: MAX_TURNS,
             reasoning_effort: None,

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::dir_rule_key;
 use crate::agent::registry::{Tool, ToolContext, non_empty, parse_input};
+use crate::security::ResourceLimit;
 
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
@@ -47,9 +48,13 @@ impl Tool for ReadFile {
         if info.is_dir() {
             return Ok(format!("Error: {} is a directory", input.path));
         }
-        if info.len() > MAX_READ_BYTES {
+        let max = ctx
+            .security
+            .resource_limit(ResourceLimit::FileReadBytes)
+            .unwrap_or(MAX_READ_BYTES);
+        if info.len() > max {
             return Ok(format!(
-                "Error: {} is {} bytes; over the {MAX_READ_BYTES}-byte limit. Read a narrower file or use bash.",
+                "Error: {} is {} bytes; over the {max}-byte limit. Read a narrower file or use bash.",
                 input.path,
                 info.len()
             ));
@@ -107,6 +112,14 @@ impl Tool for WriteFile {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> anyhow::Result<String> {
         let input = write_input(&args).map_err(anyhow::Error::msg)?;
+        let bytes = input.content.len() as u64;
+        if let Some(max) = ctx.security.resource_limit(ResourceLimit::FileWriteBytes)
+            && bytes > max
+        {
+            return Ok(format!(
+                "Error: refusing to write {bytes} bytes; over the {max}-byte limit. Split the write into smaller files."
+            ));
+        }
         let resolved = ctx.cwd.join(&input.path);
         if let Some(parent) = resolved.parent() {
             tokio::fs::create_dir_all(parent).await?;

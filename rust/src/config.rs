@@ -1,5 +1,6 @@
 //! Command-line flags, `.env` loading and provider/model/key resolution.
 
+use crate::security::SecurityMode;
 use std::path::Path;
 
 use crate::providers::registry::{PROVIDERS, ProviderDefinition};
@@ -61,6 +62,7 @@ pub struct AgentConfig {
     pub provider: ProviderName,
     pub model: String,
     pub api_key: String,
+    pub security_mode: SecurityMode,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -183,10 +185,13 @@ pub fn load_config(flags: &CliFlags) -> Result<AgentConfig, String> {
         .or_else(|| env_non_empty("MY_AGENT_MODEL"))
         .unwrap_or_else(|| provider.default_model().to_string());
 
+    let security_mode = SecurityMode::resolve(flags.security_mode.as_deref())?;
+
     Ok(AgentConfig {
         provider,
         model,
         api_key,
+        security_mode,
     })
 }
 

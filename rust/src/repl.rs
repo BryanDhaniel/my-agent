@@ -3,20 +3,18 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use crate::memory::MemoryManager;
-use crate::security::{SecurityManager, SecurityPolicy};
+use crate::session::{self, SessionStore};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 use tokio::sync::Mutex;
 
-use crate::agent::tools::default_registry;
 use crate::config::{AgentConfig, CliFlags};
 use crate::permissions::{
     AskUserGate, Asker, AutoApproveGate, PermissionGate, PermissionRequest, PermissionResponse,
 };
-use crate::providers::{ReasoningEffort, create_provider};
-use crate::runtime::{AgentEvent, MAX_TURNS, RunStatus, Runtime};
+use crate::providers::ReasoningEffort;
+use crate::runtime::{AgentEvent, RunStatus, Runtime};
 
 type SharedLines = Arc<Mutex<Lines<BufReader<Stdin>>>>;
 
@@ -90,21 +88,20 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
     } else {
         Arc::new(AskUserGate::new(StdinAsker(lines.clone())))
     };
-    let mut runtime = Runtime {
-        provider: Arc::from(create_provider(&cfg)),
-        registry: Arc::new(default_registry()),
-        gate,
-        security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
-            &cwd,
-            cfg.security_mode,
-        ))),
-        context: Default::default(),
-        memory: Arc::new(std::sync::Mutex::new(MemoryManager::load(&cwd))),
-        cwd: cwd.clone(),
-        max_turns: MAX_TURNS,
-        reasoning_effort: None,
-    };
+    let (log, resumed) = session::open(
+        SessionStore::default(),
+        flags.session_id.as_deref(),
+        flags.continue_last,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let id = log.id().to_string();
+    let (messages, summary) = resumed.map_or((Vec::new(), None), |s| (s.messages, s.summary));
+    let mut runtime = Runtime::new(&cfg, gate, cwd.clone(), log, summary);
     let mut history = crate::initial_history(&cwd);
+    if !messages.is_empty() {
+        eprintln!("resumed session {id}, {} messages", messages.len());
+    }
+    history.extend(messages);
 
     eprintln!(
         "my-agent · {} · {} · {}",

@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::ChatMessage;
 
@@ -13,7 +14,10 @@ const MAX_LIST_ITEMS: usize = 12;
 const TASK_MAX_CHARS: usize = 240;
 const LINE_MAX_CHARS: usize = 160;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Serialized in the session log with the same camelCase shape the
+/// TypeScript app writes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Summary {
     /// What the agent is currently trying to do.
     pub task: String,

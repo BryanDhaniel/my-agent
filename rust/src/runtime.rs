@@ -8,12 +8,17 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use crate::agent::registry::{ToolContext, ToolRegistry};
+use crate::agent::tools::default_registry;
 use crate::agent::{AssistantMessage, ChatMessage, ToolCallRequest, truncate_chars};
+use crate::config::AgentConfig;
+use crate::context::Summary;
 use crate::context::{ContextManager, MemoryContext};
 use crate::memory::{MemoryManager, StoreResult, extract_candidates};
 use crate::permissions::{PermissionDecision, PermissionGate, PermissionRequest};
+use crate::providers::create_provider;
 use crate::providers::{Provider, ReasoningEffort, StreamEvent, StreamOptions, TokenUsage};
-use crate::security::SecurityManager;
+use crate::security::{SecurityManager, SecurityPolicy};
+use crate::session::SessionLog;
 use std::sync::Mutex;
 
 pub const MAX_TURNS: usize = 25;
@@ -84,12 +89,42 @@ pub struct Runtime {
     pub context: Arc<Mutex<ContextManager>>,
     /// Durable project knowledge; outlives conversations.
     pub memory: Arc<Mutex<MemoryManager>>,
+    /// Where completed runs are recorded.
+    pub session: Arc<Mutex<SessionLog>>,
     pub cwd: PathBuf,
     pub max_turns: usize,
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Runtime {
+    /// Everything a run needs in `cwd`, writing to `session`; `summary` is
+    /// the compaction a resumed session carried.
+    pub fn new(
+        cfg: &AgentConfig,
+        gate: Arc<dyn PermissionGate>,
+        cwd: PathBuf,
+        session: SessionLog,
+        summary: Option<Summary>,
+    ) -> Self {
+        let mut context = ContextManager::default();
+        context.restore(summary);
+        Self {
+            provider: Arc::from(create_provider(cfg)),
+            registry: Arc::new(default_registry()),
+            gate,
+            security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
+                &cwd,
+                cfg.security_mode,
+            ))),
+            context: Arc::new(Mutex::new(context)),
+            memory: Arc::new(Mutex::new(MemoryManager::load(&cwd))),
+            session: Arc::new(Mutex::new(session)),
+            cwd,
+            max_turns: MAX_TURNS,
+            reasoning_effort: None,
+        }
+    }
+
     /// Run until the model stops calling tools. Messages it produces are
     /// appended to `history` as they happen. Cancel by dropping the future;
     /// the caller then owns restoring `history` to a consistent state.
@@ -220,9 +255,21 @@ impl Runtime {
             )));
         }
 
+        let start = start.min(history.len());
+        let summary = compacted.and_then(|_| self.context.lock().unwrap().summary().cloned());
+        let recorded = self.session.lock().unwrap().record(
+            self.provider.name(),
+            self.provider.model(),
+            &history[start..],
+            summary.as_ref(),
+        );
+        if let Err(e) = recorded {
+            on_event(AgentEvent::Error(format!("could not save session: {e}")));
+        }
+
         let mut stored = 0;
         let mut memory = self.memory.lock().unwrap();
-        for candidate in extract_candidates(&history[start.min(history.len())..]) {
+        for candidate in extract_candidates(&history[start..]) {
             match memory.store(candidate, "session") {
                 Ok(StoreResult::Created | StoreResult::Updated) => stored += 1,
                 Ok(StoreResult::Rejected(_)) => {}
@@ -365,7 +412,8 @@ mod tests {
     use super::*;
     use crate::agent::tools::default_registry;
     use crate::permissions::{AutoApproveGate, DenyAllGate};
-    use crate::security::{SecurityMode, SecurityPolicy};
+    use crate::security::SecurityMode;
+    use crate::session::SessionStore;
     use futures::stream::{self, BoxStream};
     use serde_json::json;
     use std::path::Path;
@@ -449,6 +497,9 @@ mod tests {
             ))),
             context: Arc::new(Mutex::new(ContextManager::default())),
             memory: Arc::new(Mutex::new(MemoryManager::load(cwd))),
+            session: Arc::new(Mutex::new(SessionLog::fresh(SessionStore::new(
+                cwd.join("sessions"),
+            )))),
             cwd: cwd.into(),
             max_turns,
             reasoning_effort: None,
@@ -508,6 +559,9 @@ mod tests {
             ))),
             context: Default::default(),
             memory: Arc::new(Mutex::new(MemoryManager::load(dir.path()))),
+            session: Arc::new(Mutex::new(SessionLog::fresh(SessionStore::new(
+                dir.path().join("sessions"),
+            )))),
             cwd: dir.path().into(),
             max_turns: MAX_TURNS,
             reasoning_effort: None,
@@ -538,6 +592,15 @@ mod tests {
         assert_eq!(
             request[1],
             "- (fact) Remember that deploys happen on Fridays"
+        );
+
+        // Both completed runs were recorded, in order, under one session.
+        let log = runtime.session.lock().unwrap();
+        let saved = log.store().load(log.id()).unwrap();
+        let texts: Vec<&str> = saved.messages.iter().map(ChatMessage::content).collect();
+        assert_eq!(
+            texts,
+            history.iter().map(ChatMessage::content).collect::<Vec<_>>()
         );
     }
 

@@ -113,9 +113,17 @@ impl ContextManager {
             .collect();
     }
 
-    /// Forget everything tied to the conversation (a new conversation).
-    pub fn reset(&mut self) {
-        *self = Self::new(self.budget);
+    /// Switch conversations: keep only the summary `summary` carried (if
+    /// any), dropping the per-run sources.
+    pub fn restore(&mut self, summary: Option<Summary>) {
+        *self = Self {
+            summary,
+            ..Self::new(self.budget)
+        };
+    }
+
+    pub fn summary(&self) -> Option<&Summary> {
+        self.summary.as_ref()
     }
 
     /// True when the live conversation has outgrown its budget.
@@ -424,7 +432,7 @@ mod tests {
             "earlier facts survive"
         );
 
-        cm.reset();
+        cm.restore(None);
         assert!(
             cm.build(&history)
                 .iter()

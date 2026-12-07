@@ -6,7 +6,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-/// In display order. `/session` and `/skills` arrive with their phases.
+/// In display order. `/skills` arrives with its phase.
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "help",
@@ -15,6 +15,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "new",
         description: "start a fresh conversation",
+    },
+    SlashCommand {
+        name: "session",
+        description: "list, switch to, or delete sessions",
     },
     SlashCommand {
         name: "provider",

@@ -22,6 +22,9 @@ pub enum Action {
     UseProvider(ProviderName),
     UseModel(String),
     NewConversation,
+    OpenSessions,
+    SwitchSession(String),
+    DeleteSession(String),
 }
 
 pub struct PendingPermission {
@@ -51,6 +54,7 @@ pub enum PickerKind {
     Provider,
     Model,
     Effort,
+    Session,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +326,7 @@ impl App {
                 None
             }
             "/new" if exact => Some(Action::NewConversation),
+            "/session" if exact => Some(Action::OpenSessions),
             "/verbose" if exact => {
                 self.verbose = !self.verbose;
                 self.view.notice(format!(
@@ -454,6 +459,25 @@ impl App {
         });
     }
 
+    /// Saved sessions, newest first; no list to show means a notice instead.
+    pub fn open_sessions(&mut self, items: Vec<PickItem>) {
+        if items.is_empty() {
+            self.picker = None;
+            self.view.notice("no saved sessions yet");
+            return;
+        }
+        let selected = self
+            .picker
+            .as_ref()
+            .map_or(0, |p| p.selected.min(items.len() - 1));
+        self.picker = Some(Picker {
+            kind: PickerKind::Session,
+            title: "Sessions · d delete".into(),
+            items,
+            selected,
+        });
+    }
+
     fn open_effort(&mut self) {
         let items = ReasoningEffort::ALL
             .iter()
@@ -486,12 +510,18 @@ impl App {
             KeyCode::Up => picker.selected = (picker.selected + n - 1) % n,
             KeyCode::Down => picker.selected = (picker.selected + 1) % n,
             KeyCode::Esc => self.picker = None,
+            // Delete keeps the picker open; the controller refreshes it.
+            KeyCode::Char('d') if picker.kind == PickerKind::Session => {
+                let id = picker.items.get(picker.selected)?.id.clone();
+                return Some(Action::DeleteSession(id));
+            }
             KeyCode::Enter => {
                 let picker = self.picker.take()?;
                 let id = picker.items.get(picker.selected)?.id.clone();
                 return match picker.kind {
                     PickerKind::Provider => self.use_provider(ProviderName::parse(&id)?),
                     PickerKind::Model => Some(Action::UseModel(id)),
+                    PickerKind::Session => Some(Action::SwitchSession(id)),
                     PickerKind::Effort => {
                         self.set_effort(id.parse().ok()?);
                         None
@@ -581,6 +611,39 @@ mod tests {
             Some(ViewEntry::Notice(t)) => t,
             other => panic!("expected notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_picker_switches_deletes_and_handles_an_empty_list() {
+        let mut a = app();
+        assert_eq!(
+            a.execute_command("/session"),
+            Some(Some(Action::OpenSessions))
+        );
+        a.open_sessions(vec![]);
+        assert!(a.picker.is_none());
+        assert!(
+            matches!(a.view.entries.last(), Some(ViewEntry::Notice(n)) if n == "no saved sessions yet")
+        );
+
+        let item = |id: &str| PickItem {
+            id: id.into(),
+            label: id.into(),
+            detail: String::new(),
+        };
+        a.open_sessions(vec![item("s1"), item("s2")]);
+        a.on_key(key(KeyCode::Down));
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('d'))),
+            Some(Action::DeleteSession("s2".into()))
+        );
+        a.open_sessions(vec![item("s1")]); // refreshed after the delete
+        assert_eq!(a.picker.as_ref().unwrap().selected, 0, "selection clamped");
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::SwitchSession("s1".into()))
+        );
+        assert!(a.picker.is_none());
     }
 
     #[test]

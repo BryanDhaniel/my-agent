@@ -332,7 +332,7 @@ fn score(memory: &Memory, terms: &[String]) -> u32 {
 }
 
 /// 8 hex chars; random per process, unique within it.
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -342,7 +342,7 @@ fn new_id() -> String {
 }
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-fn iso_now() -> String {
+pub(crate) fn iso_now() -> String {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

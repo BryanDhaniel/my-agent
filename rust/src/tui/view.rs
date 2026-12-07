@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::agent::ChatMessage;
 use crate::runtime::AgentEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,6 +118,23 @@ impl ChatViewState {
             role: Role::User,
             content: content.into(),
         });
+    }
+
+    /// Show a saved conversation: its user and assistant prose.
+    pub fn replay(&mut self, messages: &[ChatMessage]) {
+        for message in messages {
+            let role = match message {
+                ChatMessage::User { .. } => Role::User,
+                ChatMessage::Assistant(_) => Role::Assistant,
+                _ => continue,
+            };
+            if !message.content().trim().is_empty() {
+                self.entries.push(ViewEntry::Message {
+                    role,
+                    content: message.content().into(),
+                });
+            }
+        }
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {

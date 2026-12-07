@@ -9,8 +9,7 @@ mod view;
 
 use std::sync::Arc;
 
-use crate::memory::MemoryManager;
-use crate::security::{SecurityManager, SecurityPolicy};
+use crate::session::{self, Session, SessionLog, SessionStore};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,12 +19,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::agent::ChatMessage;
-use crate::agent::tools::default_registry;
 use crate::config::{AgentConfig, CliFlags, ProviderName};
 use crate::permissions::{Asker, ModeGate, PermissionMode, PermissionRequest, PermissionResponse};
 use crate::providers::create_provider;
-use crate::runtime::{AgentEvent, MAX_TURNS, RunOutcome, RunStatus, Runtime};
-use app::{Action, App, PendingPermission};
+use crate::runtime::{AgentEvent, RunOutcome, RunStatus, Runtime};
+use app::{Action, App, PendingPermission, PickItem};
 
 enum UiMsg {
     Agent(AgentEvent),
@@ -76,12 +74,45 @@ impl Controller {
                 self.app.view.live_text.clear();
                 self.app.view.notice("interrupted — esc stopped this turn");
             }
+            Action::NewConversation
+            | Action::OpenSessions
+            | Action::SwitchSession(_)
+            | Action::DeleteSession(_)
+                if self.turn.is_some() =>
+            {
+                self.app
+                    .view
+                    .notice("finish or cancel the current turn first");
+            }
             Action::NewConversation => {
-                self.history = crate::initial_history(&self.runtime.cwd);
-                self.runtime.context.lock().unwrap().reset();
-                self.app.view = Default::default();
-                self.app.scroll = 0;
-                self.app.view.notice("started a new conversation");
+                self.new_session();
+                let id = self.runtime.session.lock().unwrap().id().to_string();
+                self.app.view.notice(format!("started new session {id}"));
+            }
+            Action::OpenSessions => self.open_sessions(),
+            Action::SwitchSession(id) => match self.store().load(&id) {
+                Some(session) => {
+                    self.app.picker = None;
+                    self.resume(session, "switched to");
+                }
+                None => self
+                    .app
+                    .view
+                    .notice(format!("session {id} no longer exists")),
+            },
+            Action::DeleteSession(id) => {
+                if let Err(e) = self.store().delete(&id) {
+                    self.app.view.error = Some(format!("could not delete session {id}: {e}"));
+                    return;
+                }
+                if self.runtime.session.lock().unwrap().id() == id {
+                    self.new_session();
+                    let new = self.runtime.session.lock().unwrap().id().to_string();
+                    self.app.view.notice(format!("deleted {id}, started {new}"));
+                } else {
+                    self.app.view.notice(format!("deleted session {id}"));
+                }
+                self.open_sessions();
             }
             Action::UseProvider(provider) => {
                 self.switch(provider, provider.default_model().to_string());
@@ -110,6 +141,70 @@ impl Controller {
         self.runtime.provider = Arc::from(create_provider(&config));
         self.app.provider = provider;
         self.app.model = model;
+    }
+
+    fn store(&self) -> SessionStore {
+        self.runtime.session.lock().unwrap().store().clone()
+    }
+
+    /// A clean conversation in a new (not yet written) session.
+    fn new_session(&mut self) {
+        let store = self.store();
+        *self.runtime.session.lock().unwrap() = SessionLog::fresh(store);
+        self.runtime.context.lock().unwrap().restore(None);
+        self.history = crate::initial_history(&self.runtime.cwd);
+        self.app.view = Default::default();
+        self.app.scroll = 0;
+    }
+
+    /// Continue `session`: its transcript, its summary, its log file.
+    fn resume(&mut self, session: Session, verb: &str) {
+        let store = self.store();
+        *self.runtime.session.lock().unwrap() = SessionLog::resumed(store, &session.meta);
+        self.runtime
+            .context
+            .lock()
+            .unwrap()
+            .restore(session.summary);
+        self.history = crate::initial_history(&self.runtime.cwd);
+        self.history.extend(session.messages.iter().cloned());
+        self.app.view = Default::default();
+        self.app.scroll = 0;
+        self.app.view.replay(&session.messages);
+        self.app.view.notice(format!(
+            "{verb} session {}, {} messages",
+            session.meta.id,
+            session.messages.len()
+        ));
+    }
+
+    fn open_sessions(&mut self) {
+        let current = self.runtime.session.lock().unwrap().id().to_string();
+        let items = self
+            .store()
+            .list()
+            .into_iter()
+            .map(|s| PickItem {
+                label: if s.meta.id == current {
+                    format!("{} (current)", s.meta.id)
+                } else {
+                    s.meta.id.clone()
+                },
+                detail: format!(
+                    "{}/{} · {} msgs · {}",
+                    s.meta.provider,
+                    s.meta.model,
+                    s.messages.len(),
+                    s.meta
+                        .created_at
+                        .get(..16)
+                        .unwrap_or(&s.meta.created_at)
+                        .replace('T', " ")
+                ),
+                id: s.meta.id,
+            })
+            .collect();
+        self.app.open_sessions(items);
     }
 
     fn start_turn(&mut self, text: String) {
@@ -163,6 +258,12 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
         PermissionMode::Manual
     };
     let gate = Arc::new(ModeGate::new(mode, ChannelAsker(tx.clone())));
+    let (log, resumed) = session::open(
+        SessionStore::default(),
+        flags.session_id.as_deref(),
+        flags.continue_last,
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut ctl = Controller {
         app: App::new(
             cfg.provider,
@@ -170,26 +271,16 @@ pub async fn run(flags: CliFlags, cfg: AgentConfig) -> anyhow::Result<()> {
             cwd.display().to_string(),
             mode,
         ),
-        runtime: Runtime {
-            provider: Arc::from(create_provider(&cfg)),
-            registry: Arc::new(default_registry()),
-            gate: gate.clone(),
-            security: Arc::new(SecurityManager::new(SecurityPolicy::default_for(
-                &cwd,
-                cfg.security_mode,
-            ))),
-            context: Default::default(),
-            memory: Arc::new(std::sync::Mutex::new(MemoryManager::load(&cwd))),
-            cwd: cwd.clone(),
-            max_turns: MAX_TURNS,
-            reasoning_effort: None,
-        },
+        runtime: Runtime::new(&cfg, gate.clone(), cwd.clone(), log, None),
         history: crate::initial_history(&cwd),
         gate,
         turn: None,
         tx,
         quit: false,
     };
+    if let Some(session) = resumed {
+        ctl.resume(session, "resumed");
+    }
 
     let mut terminal = ratatui::init();
     crossterm::execute!(std::io::stdout(), EnableBracketedPaste)?;

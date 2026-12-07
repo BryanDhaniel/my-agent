@@ -9,6 +9,7 @@ mod providers;
 mod repl;
 mod runtime;
 mod security;
+mod session;
 mod tui;
 
 use std::io::IsTerminal as _;
@@ -81,15 +82,6 @@ fn main() -> std::process::ExitCode {
         print!("{}", config::USAGE);
         return std::process::ExitCode::SUCCESS;
     }
-    for (set, flag) in [
-        (flags.session_id.is_some(), "--session"),
-        (flags.continue_last, "--continue"),
-    ] {
-        if set {
-            eprintln!("warning: {flag} is not supported by the Rust port yet; ignoring it");
-        }
-    }
-
     // SAFETY: no other thread exists yet; the tokio runtime starts below.
     unsafe { config::load_dotenv(Path::new(".")) };
     let cfg = match config::load_config(&flags) {

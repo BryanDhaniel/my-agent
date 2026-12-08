@@ -29,15 +29,18 @@ fn theme() -> Theme {
     }
 }
 
-/// (group, title); the first is the open session.
-const SESSIONS: [(&str, &str); 6] = [
-    ("Today", "Fix clamp off-by-one"),
-    ("Today", "Port evals to Rust"),
-    ("Today", "Live model picker"),
-    ("Earlier", "MCP stdio client"),
-    ("Earlier", "Observability logs"),
-    ("Earlier", "Sub-agent orchestration"),
+/// (group, title, last active); the first is the open session.
+const SESSIONS: [(&str, &str, &str); 6] = [
+    ("Today", "Fix clamp off-by-one", "now"),
+    ("Today", "Port evals to Rust", "2h"),
+    ("Today", "Live model picker", "5h"),
+    ("Earlier", "MCP stdio client", "Tue"),
+    ("Earlier", "Observability logs", "Mon"),
+    ("Earlier", "Sub-agent runs", "Dec 1"),
 ];
+
+/// Sidebar labels recede to this grey; the open session alone is full ink.
+const SIDEBAR_LABEL: Color = Color::hex(0xb3ada2);
 
 const PATCH: &str = "--- a/src/mathx.mjs
 +++ b/src/mathx.mjs
@@ -50,32 +53,33 @@ const PATCH: &str = "--- a/src/mathx.mjs
 +}
 ";
 
-/// A full-width clickable sidebar row that highlights on hover.
-fn nav_row(app: &App, icon: &str, label: &str, active: bool) -> View {
+/// One sidebar row: optional icon, label, and a grey note on the right
+/// (a time or a shortcut). The active row is marked by brightness and a
+/// one-step lighter fill, never by colour; every row takes that fill on hover.
+fn nav_row(app: &App, icon: &str, label: &str, note: &str, active: bool) -> View {
     let t = app.theme();
-    let rest = if active { t.highlight_bg } else { t.surface };
+    let rest = if active { t.highlight_bg } else { t.background };
     let row = View::new(app)
         .row()
+        .margin_x(1)
         .padding_x(1)
         .bg(rest)
-        .mouse_pointer(MousePointer::POINTER)
-        .child(
-            &Text::new(app, if active { "▎" } else { " " })
-                .fg(t.accent)
-                .shrink(0.0),
-        )
-        .child(
-            &Text::new(app, format!("{icon} "))
-                .fg(if active { t.accent } else { t.muted })
-                .shrink(0.0),
-        )
-        .child(
-            &Text::new(app, label)
-                .fg(if active { t.highlight_fg } else { t.foreground })
-                .wrap(WrapMode::None)
-                .truncate(true)
-                .grow(1.0),
-        );
+        .mouse_pointer(MousePointer::POINTER);
+    if !icon.is_empty() {
+        row.add(&Text::new(app, format!("{icon}  ")).fg(t.muted).shrink(0.0));
+    }
+    row.add(
+        &Text::new(app, label)
+            .fg(if active {
+                t.highlight_fg
+            } else {
+                SIDEBAR_LABEL
+            })
+            .wrap(WrapMode::None)
+            .truncate(true)
+            .grow(1.0),
+    );
+    row.add(&Text::new(app, format!(" {note}")).fg(t.muted).shrink(0.0));
     row.on_hover({
         let row = row.clone();
         move |_cx, hovered| {
@@ -94,7 +98,7 @@ fn icon_button(app: &App, icon: &str) -> Text {
     button.on_hover({
         let button = button.clone();
         move |_cx, hovered| {
-            button.fg(if hovered { t.accent } else { t.muted });
+            button.fg(if hovered { t.highlight_fg } else { t.muted });
         }
     });
     button
@@ -115,72 +119,147 @@ impl Sidebar {
     }
 }
 
-fn sidebar(app: &App) -> Sidebar {
+/// The local account name, from the environment; the mockup invents no user.
+fn user_name() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "you".into())
+}
+
+/// Bottom of the sidebar: an initial as the avatar, the user's name, and
+/// the account the agent runs on. `compact` is the rail's avatar alone.
+fn profile(app: &App, compact: bool) -> View {
     let t = app.theme();
-    let close = icon_button(app, "«");
-    let header = View::new(app)
+    let name = user_name();
+    let initial: String = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    // A filled square spanning the name's two lines (one line on the rail).
+    let avatar = View::new(app)
+        .size(if compact { 3 } else { 4 }, if compact { 1 } else { 2 })
+        .bg(Color::hex(0x4a4640))
+        .justify(Justify::Start)
+        .align_items(Align::Center)
+        .shrink(0.0)
+        .child(&Text::new(app, initial).fg(t.highlight_fg).bold());
+    let row = View::new(app)
         .row()
-        .padding_edge(Edge::Left, 2)
-        .child(&Text::new(app, vec!["◆ ".fg(t.accent), "my-agent".bold()]).grow(1.0))
-        .child(&close);
-
-    let sessions = View::new(app);
-    let mut group = "";
-    for (i, (name, title)) in SESSIONS.iter().enumerate() {
-        if *name != group {
-            group = name;
-            sessions.add(
-                &Text::new(app, format!("  {name}"))
-                    .fg(t.muted)
-                    .margin_edge(Edge::Top, 1),
-            );
-        }
-        sessions.add(&nav_row(app, "", title, i == 0));
+        .gap(1)
+        .margin_x(if compact { 0 } else { 1 })
+        .padding_x(1)
+        .padding_y(if compact { 0 } else { 1 })
+        .mouse_pointer(MousePointer::POINTER)
+        .child(&avatar);
+    if !compact {
+        row.add(
+            &View::new(app)
+                .grow(1.0)
+                .child(
+                    &Text::new(app, name)
+                        .fg(t.highlight_fg)
+                        .wrap(WrapMode::None)
+                        .truncate(true),
+                )
+                .child(
+                    &Text::new(app, "OpenAI · API key")
+                        .fg(t.muted)
+                        .wrap(WrapMode::None)
+                        .truncate(true),
+                ),
+        );
+        row.add(&Text::new(app, "^").fg(t.muted).shrink(0.0));
     }
+    row.on_hover({
+        let row = row.clone();
+        move |_cx, hovered| {
+            row.bg(if hovered {
+                t.highlight_bg
+            } else {
+                t.background
+            });
+        }
+    });
+    row
+}
 
-    let footer = View::new(app)
-        .border(BorderStyle::Single)
-        .border_sides(Sides::TOP)
-        .border_color(t.border)
-        .padding_x(2)
-        .child(
-            &Text::new(app, "~/projects/mathx")
-                .wrap(WrapMode::None)
-                .truncate(true),
-        )
-        .child(&Text::new(app, "openai · gpt-4o-mini").fg(t.muted));
-
-    let open = View::new(app)
-        .width(32)
-        .bg(t.surface)
+/// Both sidebar states share the canvas ground and one quiet rule on the right.
+fn sidebar_frame(app: &App, width: u32) -> View {
+    let t = app.theme();
+    View::new(app)
+        .width(width)
+        .bg(t.background)
         .border(BorderStyle::Single)
         .border_sides(Sides::RIGHT)
         .border_color(t.border)
-        .padding_edge(Edge::Top, 1)
-        .child(&header)
-        .child(&View::new(app).margin_edge(Edge::Top, 1).child(&nav_row(
-            app,
-            "+",
-            "New session",
-            false,
-        )))
-        .child(&nav_row(app, "/", "Search sessions", false))
+        .padding_y(1)
+}
+
+fn sidebar(app: &App) -> Sidebar {
+    let t = app.theme();
+    let close = icon_button(app, "«");
+    // Product, then the scope it works in.
+    let identity = View::new(app)
+        .padding_edge(Edge::Left, 2)
+        .child(
+            &View::new(app)
+                .row()
+                .child(
+                    &Text::new(app, "my-agent")
+                        .fg(t.highlight_fg)
+                        .bold()
+                        .grow(1.0),
+                )
+                .child(&close),
+        )
+        .child(
+            &Text::new(app, "mathx · ~/projects/mathx")
+                .fg(t.muted)
+                .wrap(WrapMode::None)
+                .truncate(true),
+        );
+
+    let actions = View::new(app)
+        .margin_edge(Edge::Top, 1)
+        .child(&nav_row(app, "+", "New session", "^N", false))
+        .child(&nav_row(app, "/", "Search", "^K", false));
+
+    let sessions = View::new(app);
+    let mut group = "";
+    for (i, (name, title, when)) in SESSIONS.iter().enumerate() {
+        if *name != group {
+            group = name;
+            sessions.add(
+                &Text::new(app, *name)
+                    .fg(t.muted)
+                    .padding_edge(Edge::Left, 2)
+                    .margin_edge(Edge::Top, 1),
+            );
+        }
+        sessions.add(&nav_row(app, "", title, when, i == 0));
+    }
+
+    let footer = profile(app, false);
+
+    let open = sidebar_frame(app, 32)
+        .child(&identity)
+        .child(&actions)
         .child(&sessions)
         .child(&View::new(app).grow(1.0))
         .child(&footer);
 
     let expand = icon_button(app, "»");
-    let rail = View::new(app)
-        .width(5)
-        .bg(t.surface)
-        .border(BorderStyle::Single)
-        .border_sides(Sides::RIGHT)
-        .border_color(t.border)
-        .padding_edge(Edge::Top, 1)
+    let rail = sidebar_frame(app, 5)
         .gap(1)
+        .child(&Text::new(app, " m").fg(t.highlight_fg).bold())
         .child(&expand)
         .child(&icon_button(app, "+"))
         .child(&icon_button(app, "/"))
+        .child(&View::new(app).grow(1.0))
+        .child(&profile(app, true))
         .visible(false);
 
     for button in [&close, &expand] {
@@ -452,7 +531,7 @@ mod tests {
         let ui = super::build(&app);
         let text = screen(&app, 40);
         assert!(
-            text.contains("Today") && text.contains("Earlier") && text.contains("Search sessions"),
+            text.contains("Today") && text.contains("Earlier") && text.contains("New session"),
             "{text}"
         );
         let first = text.lines().nth(1).unwrap();
@@ -465,7 +544,13 @@ mod tests {
         assert!(!ui.sidebar.open.is_visible() && ui.sidebar.rail.is_visible());
         let text = screen(&app, 40);
         assert!(!text.contains("Port evals") && text.contains('»'), "{text}");
-        app.click(2, 1);
+        let (y, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains('»'))
+            .unwrap();
+        let x = line.chars().position(|c| c == '»').unwrap();
+        app.click(x as u16, y as u16);
         assert!(ui.sidebar.open.is_visible() && !ui.sidebar.rail.is_visible());
     }
 }

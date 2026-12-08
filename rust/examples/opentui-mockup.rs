@@ -20,8 +20,9 @@ fn theme() -> Theme {
         focus: Color::hex(0xe0915f),
         highlight_bg: Color::hex(0x33312d),
         highlight_fg: Color::hex(0xf2eee6),
-        input_bg: Color::hex(0x262522),
-        input_focused_bg: Color::hex(0x2b2a26),
+        // The composer's frame is the field; the text sits on the ground.
+        input_bg: Color::hex(0x1c1b19),
+        input_focused_bg: Color::hex(0x1c1b19),
         success: Color::hex(0x8fbf7f),
         warning: Color::hex(0xe0c060),
         error: Color::hex(0xe07a6a),
@@ -39,12 +40,22 @@ const SESSIONS: [(&str, &str, &str); 6] = [
     ("Earlier", "Sub-agent runs", "Dec 1"),
 ];
 
+// The grid, in cells. Horizontal gutter 2, vertical gutter 1, everywhere.
+// Sidebar: one edge at column 2 (titles, sessions, icons, avatar), labels
+// after an icon or avatar at column 6, right edge 2 in from the rule.
+// Main and diff columns: plain text and box borders on column 2, text
+// inside a box on column 4, the same 2 on the right. Every column's first
+// line sits on row 1.
+const GUTTER: u32 = 2;
+/// Icon or avatar slot before a sidebar label: 3 cells and a space.
+const SLOT: u32 = 3;
+
 /// Sidebar labels recede to this grey; the open session alone is full ink.
 const SIDEBAR_LABEL: Color = Color::hex(0xb3ada2);
 
 const PATCH: &str = "--- a/src/mathx.mjs
 +++ b/src/mathx.mjs
-@@ -1,4 +1,8 @@
+@@ -1,2 +1,6 @@
  export function add(a, b) { return a + b; }
  export function subtract(a, b) { return a - b; }
 +
@@ -66,7 +77,7 @@ fn nav_row(app: &App, icon: &str, label: &str, note: &str, active: bool) -> View
         .bg(rest)
         .mouse_pointer(MousePointer::POINTER);
     if !icon.is_empty() {
-        row.add(&Text::new(app, format!("{icon}  ")).fg(t.muted).shrink(0.0));
+        row.add(&Text::new(app, icon).fg(t.muted).width(SLOT + 1).shrink(0.0));
     }
     row.add(
         &Text::new(app, label)
@@ -138,41 +149,29 @@ fn profile(app: &App, compact: bool) -> View {
         .next()
         .map(|c| c.to_uppercase().collect())
         .unwrap_or_default();
-    // A filled square spanning the name's two lines (one line on the rail).
-    let avatar = View::new(app)
-        .size(if compact { 3 } else { 4 }, if compact { 1 } else { 2 })
+    // One line: the initial in a filled cell, the name, the menu caret.
+    let avatar = Text::new(app, format!(" {initial} "))
         .bg(Color::hex(0x4a4640))
-        .justify(Justify::Start)
-        .align_items(Align::Center)
-        .shrink(0.0)
-        .child(&Text::new(app, initial).fg(t.highlight_fg).bold());
+        .fg(t.highlight_fg)
+        .bold()
+        .shrink(0.0);
     let row = View::new(app)
         .row()
         .gap(1)
-        .margin_x(if compact { 0 } else { 1 })
-        .padding_x(1)
-        .padding_y(if compact { 0 } else { 1 })
         .mouse_pointer(MousePointer::POINTER)
         .child(&avatar);
-    if !compact {
-        row.add(
-            &View::new(app)
-                .grow(1.0)
-                .child(
-                    &Text::new(app, name)
-                        .fg(t.highlight_fg)
-                        .wrap(WrapMode::None)
-                        .truncate(true),
-                )
-                .child(
-                    &Text::new(app, "OpenAI · API key")
-                        .fg(t.muted)
-                        .wrap(WrapMode::None)
-                        .truncate(true),
-                ),
-        );
-        row.add(&Text::new(app, "^").fg(t.muted).shrink(0.0));
+    if compact {
+        return row;
     }
+    row.padding_x(1);
+    row.add(
+        &Text::new(app, name)
+            .fg(t.highlight_fg)
+            .wrap(WrapMode::None)
+            .truncate(true)
+            .grow(1.0),
+    );
+    row.add(&Text::new(app, "^").fg(t.muted).shrink(0.0));
     row.on_hover({
         let row = row.clone();
         move |_cx, hovered| {
@@ -183,7 +182,14 @@ fn profile(app: &App, compact: bool) -> View {
             });
         }
     });
-    row
+    // A quiet rule sets the account apart from the session list.
+    View::new(app)
+        .border(BorderStyle::Single)
+        .border_sides(Sides::TOP)
+        .border_color(t.border)
+        .margin_x(1)
+        .padding_edge(Edge::Top, 1)
+        .child(&row)
 }
 
 /// Both sidebar states share the canvas ground and one quiet rule on the right.
@@ -191,6 +197,7 @@ fn sidebar_frame(app: &App, width: u32) -> View {
     let t = app.theme();
     View::new(app)
         .width(width)
+        .shrink(0.0)
         .bg(t.background)
         .border(BorderStyle::Single)
         .border_sides(Sides::RIGHT)
@@ -203,7 +210,8 @@ fn sidebar(app: &App) -> Sidebar {
     let close = icon_button(app, "«");
     // Product, then the scope it works in.
     let identity = View::new(app)
-        .padding_edge(Edge::Left, 2)
+        .padding_edge(Edge::Left, GUTTER)
+        .padding_edge(Edge::Right, GUTTER - 1)
         .child(
             &View::new(app)
                 .row()
@@ -235,7 +243,7 @@ fn sidebar(app: &App) -> Sidebar {
             sessions.add(
                 &Text::new(app, *name)
                     .fg(t.muted)
-                    .padding_edge(Edge::Left, 2)
+                    .padding_edge(Edge::Left, GUTTER)
                     .margin_edge(Edge::Top, 1),
             );
         }
@@ -252,7 +260,7 @@ fn sidebar(app: &App) -> Sidebar {
         .child(&footer);
 
     let expand = icon_button(app, "»");
-    let rail = sidebar_frame(app, 5)
+    let rail = sidebar_frame(app, SLOT + 1)
         .gap(1)
         .child(&Text::new(app, " m").fg(t.highlight_fg).bold())
         .child(&expand)
@@ -275,14 +283,15 @@ fn user_message(app: &App, text: &str) -> View {
     let t = app.theme();
     View::new(app)
         .bg(t.highlight_bg)
-        .padding_x(2)
+        .margin_x(GUTTER)
+        .padding_x(GUTTER)
         .padding_y(1)
         .child(&Text::new(app, text).fg(t.highlight_fg))
 }
 
 fn assistant_message(app: &App, markdown: &str) -> View {
     View::new(app)
-        .padding_x(2)
+        .padding_x(GUTTER)
         .child(&Markdown::new(app).set_markdown(markdown))
 }
 
@@ -311,7 +320,7 @@ fn tool_card(app: &App, name: &str, target: &str, status: &str, body: &str, open
             ],
         ));
     let content = View::new(app)
-        .padding_edge(Edge::Left, 2)
+        .padding_edge(Edge::Left, GUTTER)
         .child(&Text::new(app, body).fg(t.muted))
         .visible(open);
     header.on_click({
@@ -323,10 +332,10 @@ fn tool_card(app: &App, name: &str, target: &str, status: &str, body: &str, open
         }
     });
     View::new(app)
-        .margin_x(2)
+        .margin_x(GUTTER)
         .border(BorderStyle::Rounded)
         .border_color(t.border)
-        .padding_x(1)
+        .padding_x(GUTTER - 1)
         .child(&header)
         .child(&content)
 }
@@ -335,12 +344,8 @@ fn chip(app: &App, label: &str, value: &str) -> Text {
     let t = app.theme();
     Text::new(
         app,
-        vec![
-            format!(" {label} ").fg(t.muted),
-            format!("{value} ").fg(t.foreground),
-        ],
+        vec![format!("{label} ").fg(t.muted), value.fg(SIDEBAR_LABEL)],
     )
-    .bg(t.highlight_bg)
     .wrap(WrapMode::None)
     .shrink(0.0)
     .mouse_pointer(MousePointer::POINTER)
@@ -358,12 +363,17 @@ fn diff_panel(app: &App) -> View {
         .border(BorderStyle::Single)
         .border_sides(Sides::LEFT)
         .border_color(t.border)
-        .padding_x(1)
+        .padding_x(GUTTER)
+        .padding_y(1)
         .gap(1)
-        .child(&Text::new(
-            app,
-            vec!["Changes ".bold(), "src/mathx.mjs  +4 −0".fg(t.muted)],
-        ))
+        .child(
+            &Text::new(
+                app,
+                vec!["Changes ".bold(), "src/mathx.mjs  +4 −0".fg(t.muted)],
+            )
+            .wrap(WrapMode::None)
+            .truncate(true),
+        )
         .child(&diff)
 }
 
@@ -377,6 +387,7 @@ pub struct Mockup {
 fn build(app: &App) -> Mockup {
     let t = app.theme();
     let transcript = ScrollBox::new(app).sticky(true).grow(1.0);
+    transcript.content_gap(1);
     transcript
         .add(&user_message(app, "clamp() is missing from src/mathx.mjs and the test fails. Fix it."))
         .add(&assistant_message(app, "I'll look at the module and its test first."))
@@ -406,16 +417,17 @@ fn build(app: &App) -> Mockup {
         }
     });
     let composer_box = View::new(app)
-        .margin_x(2)
+        .margin_x(GUTTER)
         .border(BorderStyle::Rounded)
         .border_color(t.border)
         .highlight_focus()
-        .padding_x(1)
+        .padding_x(GUTTER - 1)
         .child(&composer)
         .child(
             &View::new(app)
                 .row()
-                .gap(1)
+                .gap(2)
+                .overflow(Overflow::Hidden)
                 .child(&chip(app, "model", "gpt-4o-mini"))
                 .child(&chip(app, "effort", "medium"))
                 .child(&chip(app, "mode", "ask"))
@@ -430,11 +442,25 @@ fn build(app: &App) -> Mockup {
 
     let header = View::new(app)
         .row()
-        .padding_x(2)
-        .child(&Text::new(app, "Fix clamp off-by-one").bold().grow(1.0))
-        .child(&Text::new(app, "~/projects/mathx · 6.1k tokens").fg(t.muted));
+        .padding_x(GUTTER)
+        .gap(GUTTER)
+        .child(
+            &Text::new(app, "Fix clamp off-by-one")
+                .bold()
+                .wrap(WrapMode::None)
+                .shrink(0.0),
+        )
+        .child(&View::new(app).grow(1.0))
+        .child(
+            &Text::new(app, "~/projects/mathx · 6.1k tokens")
+                .fg(t.muted)
+                .wrap(WrapMode::None)
+                .truncate(true),
+        );
+    // The conversation keeps a readable width; the diff panel gives way.
     let main = View::new(app)
         .grow(1.0)
+        .min_width(56)
         .gap(1)
         .padding_y(1)
         .child(&header)

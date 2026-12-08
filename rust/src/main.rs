@@ -4,6 +4,10 @@ mod agent;
 mod config;
 mod context;
 mod credentials;
+
+// shortcut: only examples/opentui-demo.rs uses OpenTUI so far; drop this once tui/ is ported to it.
+#[cfg(feature = "opentui")]
+use opentui as _;
 mod eval;
 mod mcp;
 mod memory;

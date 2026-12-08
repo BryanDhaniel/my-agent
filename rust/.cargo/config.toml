@@ -1,0 +1,4 @@
+# Only `--features opentui` uses this; fetch it with scripts/fetch-opentui.sh.
+[env]
+OPENTUI_LIB_DIR = { value = "vendor/opentui-native", relative = true }
+OPENTUI_LIB_HINT = "run scripts/fetch-opentui.sh"

@@ -9,6 +9,7 @@ async-stream = "0.3.6"
 async-trait = "0.1.92"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.34"
+opentui = { version = "0.9.15", features = ["tokio"], optional = true }
 ratatui = "0.30.2"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy"] }
@@ -19,3 +20,14 @@ unicode-width = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[features]
+opentui = ["dep:opentui"]
+
+[[example]]
+name = "opentui-demo"
+required-features = ["opentui"]
+
+[[example]]
+name = "opentui-mockup"
+required-features = ["opentui"]
